@@ -1,5 +1,7 @@
 # BlackAxiom ORACLE
 
+**What it is for.** ORACLE supplies decision algorithms and the contract for decision providers. It holds no authoritative state: ANIMUS, EDICT or a host calls it and acts on the answer. How the packages divide the work: [BlackAxiom architecture](https://github.com/barnstorm/blackaxiom-nexus/blob/main/ARCHITECTURE.md).
+
 Engine-independent decision provider SDK, optional runtime, hypothetical model contract, generic decision algorithms, and native C ABI (`include/decision_sdk.h`).
 
 Depends only on `blackaxiom-nexus` (`../blackaxiom-nexus`). Never links to EDICT, ANIMUS, OMEN, or any game engine (`DEC-001`).
