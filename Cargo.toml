@@ -1,0 +1,16 @@
+[package]
+name = "blackaxiom-oracle"
+version = "0.1.0"
+edition = "2021"
+description = "ORACLE: engine-independent decision provider SDK, runtime, hypothetical models, generic algorithms, and C ABI"
+
+[lib]
+name = "oracle"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+blackaxiom-nexus = { path = "../blackaxiom-nexus" }
+sha2 = "0.10"
+
+[dev-dependencies]
+blackaxiom-edict = { path = "../blackaxiom-edict" }

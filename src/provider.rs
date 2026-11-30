@@ -1,0 +1,293 @@
+//! Decision provider trait and core provider adapters:
+//! - `HostCallbackProvider` (game-native direct callback, D-02)
+//! - `RecordedProvider` (deterministic replay of recorded nondeterministic responses, D-25)
+//! - `ExternalEndpointProvider` (nonblocking message-based external service adapter, D-05)
+
+use crate::protocol::{
+    DecisionContext, DecisionMessage, DecisionResult, DecisionStage, Determinism, JobStatus,
+    ProviderDescriptor, ResultKind, WorkBudget,
+};
+use nexus::{ErrorCode, NexusError, Result, Value};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
+
+/// Core decision provider interface supporting both synchronous and resumable jobs,
+/// checkpoints, idempotent outcome adaptation, and same-tick provisional state (spec 7, 11, 19, 20).
+pub trait DecisionProvider {
+    fn descriptor(&self) -> ProviderDescriptor;
+
+    fn configure(&mut self, _config: &Value) -> Result<()> {
+        Ok(())
+    }
+
+    /// Starts a job with an immutable context. Immediate providers may compute the result immediately;
+    /// resumable providers initialize private continuation state.
+    fn begin(&mut self, ctx: &DecisionContext) -> Result<()>;
+
+    /// Advances a job by at most `slice` work units, returning the current result/disposition.
+    fn advance(&mut self, job_id: &str, slice: &WorkBudget) -> Result<DecisionResult>;
+
+    /// Cancels a job and discards its continuation state.
+    fn cancel(&mut self, _job_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Delivers a committed action outcome for adaptation (must be idempotent by `outcome_id`).
+    fn on_outcome(&mut self, _outcome_id: &str, _outcome: &Value) -> Result<()> {
+        Ok(())
+    }
+
+    /// Exports private provider state for checkpointing.
+    fn export_state(&self) -> Value {
+        Value::Null
+    }
+
+    /// Restores private provider state from a checkpoint.
+    fn restore_state(&mut self, _state: &Value) -> Result<()> {
+        Ok(())
+    }
+
+    /// Same-tick provisional transaction: snapshot state before provisional work (spec 20, D-27/D-28).
+    fn prepare(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Commits provisional changes for `tx_id` (idempotent).
+    fn commit(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    /// Discards provisional changes for `tx_id` and restores pre-prepare state (idempotent).
+    fn abort(&mut self, _tx_id: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn boxed_clone(&self) -> Box<dyn DecisionProvider>;
+}
+
+type CallbackFn = Arc<dyn Fn(&DecisionContext, &WorkBudget) -> Result<DecisionResult> + Send + Sync>;
+
+/// Game-native host callback provider (Phase 3 / D-02).
+#[derive(Clone)]
+pub struct HostCallbackProvider {
+    desc: ProviderDescriptor,
+    callback: CallbackFn,
+    contexts: BTreeMap<String, DecisionContext>,
+    outcomes_seen: BTreeSet<String>,
+    provisional_backup: Option<BTreeSet<String>>,
+}
+
+impl HostCallbackProvider {
+    pub fn new(
+        id: &str,
+        stages: &[DecisionStage],
+        callback: impl Fn(&DecisionContext, &WorkBudget) -> Result<DecisionResult> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let desc = ProviderDescriptor::new(id, "1.0.0", stages)?;
+        Ok(HostCallbackProvider {
+            desc,
+            callback: Arc::new(callback),
+            contexts: BTreeMap::new(),
+            outcomes_seen: BTreeSet::new(),
+            provisional_backup: None,
+        })
+    }
+}
+
+impl DecisionProvider for HostCallbackProvider {
+    fn descriptor(&self) -> ProviderDescriptor {
+        self.desc.clone()
+    }
+
+    fn begin(&mut self, ctx: &DecisionContext) -> Result<()> {
+        self.contexts.insert(ctx.job_id.clone(), ctx.clone());
+        Ok(())
+    }
+
+    fn advance(&mut self, job_id: &str, slice: &WorkBudget) -> Result<DecisionResult> {
+        let ctx = self
+            .contexts
+            .get(job_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown job {job_id}")))?;
+        (self.callback)(ctx, slice)
+    }
+
+    fn cancel(&mut self, job_id: &str) -> Result<()> {
+        self.contexts.remove(job_id);
+        Ok(())
+    }
+
+    fn on_outcome(&mut self, outcome_id: &str, _outcome: &Value) -> Result<()> {
+        self.outcomes_seen.insert(outcome_id.into());
+        Ok(())
+    }
+
+    fn prepare(&mut self, _tx_id: &str) -> Result<()> {
+        self.provisional_backup = Some(self.outcomes_seen.clone());
+        Ok(())
+    }
+
+    fn commit(&mut self, _tx_id: &str) -> Result<()> {
+        self.provisional_backup = None;
+        Ok(())
+    }
+
+    fn abort(&mut self, _tx_id: &str) -> Result<()> {
+        if let Some(prev) = self.provisional_backup.take() {
+            self.outcomes_seen = prev;
+        }
+        Ok(())
+    }
+
+    fn boxed_clone(&self) -> Box<dyn DecisionProvider> {
+        Box::new(self.clone())
+    }
+}
+
+/// Replays recorded responses from an externally nondeterministic provider without querying it again (spec 19, D-25).
+#[derive(Clone)]
+pub struct RecordedProvider {
+    desc: ProviderDescriptor,
+    recordings: BTreeMap<String, DecisionResult>, // keyed by context_hash or job_id
+    contexts: BTreeMap<String, DecisionContext>,
+}
+
+impl RecordedProvider {
+    pub fn new(id: &str, stages: &[DecisionStage]) -> Result<Self> {
+        let mut desc = ProviderDescriptor::new(id, "1.0.0", stages)?;
+        desc.determinism = Determinism::ExternallyNondeterministic;
+        Ok(RecordedProvider { desc, recordings: BTreeMap::new(), contexts: BTreeMap::new() })
+    }
+
+    pub fn record(&mut self, key: &str, result: DecisionResult) {
+        self.recordings.insert(key.into(), result);
+    }
+}
+
+impl DecisionProvider for RecordedProvider {
+    fn descriptor(&self) -> ProviderDescriptor {
+        self.desc.clone()
+    }
+
+    fn begin(&mut self, ctx: &DecisionContext) -> Result<()> {
+        self.contexts.insert(ctx.job_id.clone(), ctx.clone());
+        Ok(())
+    }
+
+    fn advance(&mut self, job_id: &str, _slice: &WorkBudget) -> Result<DecisionResult> {
+        let ctx = self
+            .contexts
+            .get(job_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown job {job_id}")))?;
+        let hash = ctx.context_hash();
+        if let Some(rec) = self.recordings.get(&hash).or_else(|| self.recordings.get(job_id)) {
+            let mut out = rec.clone();
+            out.job_id = ctx.job_id.clone();
+            out.decision_epoch = ctx.decision_epoch;
+            Ok(out)
+        } else {
+            Ok(DecisionResult::no_decision(ctx, &format!("rec:miss:{job_id}"), "NO_RECORDED_RESPONSE"))
+        }
+    }
+
+    fn boxed_clone(&self) -> Box<dyn DecisionProvider> {
+        Box::new(self.clone())
+    }
+}
+
+/// Nonblocking message-pump adapter for an external/remote decision service (spec 18, D-05, D-24).
+#[derive(Clone)]
+pub struct ExternalEndpointProvider {
+    desc: ProviderDescriptor,
+    pub outbox: VecDeque<DecisionMessage>,
+    contexts: BTreeMap<String, DecisionContext>,
+    received_results: BTreeMap<String, DecisionResult>,
+    next_seq: u64,
+}
+
+impl ExternalEndpointProvider {
+    pub fn new(desc: ProviderDescriptor) -> Self {
+        ExternalEndpointProvider {
+            desc,
+            outbox: VecDeque::new(),
+            contexts: BTreeMap::new(),
+            received_results: BTreeMap::new(),
+            next_seq: 1,
+        }
+    }
+
+    /// Delivers an inbound `decision.result` message from the external service.
+    pub fn deliver_message(&mut self, msg: &DecisionMessage) -> Result<()> {
+        if msg.msg_type == "decision.result" {
+            let res = DecisionResult::from_value(&msg.payload)?;
+            self.received_results.insert(res.job_id.clone(), res);
+            Ok(())
+        } else {
+            Err(NexusError::new(ErrorCode::InvalidSchema, format!("unexpected external message {}", msg.msg_type)))
+        }
+    }
+
+    pub fn poll_outbox(&mut self) -> Option<DecisionMessage> {
+        self.outbox.pop_front()
+    }
+}
+
+impl DecisionProvider for ExternalEndpointProvider {
+    fn descriptor(&self) -> ProviderDescriptor {
+        self.desc.clone()
+    }
+
+    fn begin(&mut self, ctx: &DecisionContext) -> Result<()> {
+        self.contexts.insert(ctx.job_id.clone(), ctx.clone());
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.outbox.push_back(DecisionMessage {
+            msg_type: "decision.begin".into(),
+            message_id: format!("ext:begin:{seq}"),
+            session_id: "session:1".into(),
+            sender: "oracle:runtime".into(),
+            recipient: self.desc.id.clone(),
+            job_id: Some(ctx.job_id.clone()),
+            decision_epoch: ctx.decision_epoch,
+            sequence: seq,
+            payload: ctx.to_value(),
+        });
+        Ok(())
+    }
+
+    fn advance(&mut self, job_id: &str, _slice: &WorkBudget) -> Result<DecisionResult> {
+        let ctx = self
+            .contexts
+            .get(job_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown job {job_id}")))?;
+        if let Some(res) = self.received_results.get(job_id) {
+            return Ok(res.clone());
+        }
+        let mut waiting = DecisionResult::completed(ctx, &format!("wait:{job_id}"), ResultKind::Wait, Value::Null);
+        waiting.status = JobStatus::WaitingInput;
+        waiting.reason_code = "AWAITING_EXTERNAL".into();
+        Ok(waiting)
+    }
+
+    fn cancel(&mut self, job_id: &str) -> Result<()> {
+        self.contexts.remove(job_id);
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.outbox.push_back(DecisionMessage {
+            msg_type: "decision.cancel".into(),
+            message_id: format!("ext:cancel:{seq}"),
+            session_id: "session:1".into(),
+            sender: "oracle:runtime".into(),
+            recipient: self.desc.id.clone(),
+            job_id: Some(job_id.into()),
+            decision_epoch: 0,
+            sequence: seq,
+            payload: Value::map([("job_id", job_id.into())]),
+        });
+        Ok(())
+    }
+
+    fn boxed_clone(&self) -> Box<dyn DecisionProvider> {
+        Box::new(self.clone())
+    }
+}
