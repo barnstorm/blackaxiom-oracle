@@ -319,6 +319,15 @@ impl DecisionRuntime {
         Ok(true)
     }
 
+    /// Begins a job from `{provider_id, context}` as data (the NEXUS intent parameters) and returns its job id.
+    fn begin_from_parameters(&mut self, parameters: &Value) -> Result<String> {
+        let provider_id = nexus::message::req_str(parameters, "provider_id")?;
+        let ctx = DecisionContext::from_value(nexus::message::req(parameters, "context")?)?;
+        let job_id = ctx.job_id.clone();
+        self.begin_job(&provider_id, ctx)?;
+        Ok(job_id)
+    }
+
     pub fn cancel_job(&mut self, job_id: &str) -> Result<()> {
         let provider_id = {
             let j = self
@@ -533,8 +542,9 @@ impl DecisionRuntime {
 
 impl nexus::Provider for DecisionRuntime {
     fn describe(&self) -> nexus::ServiceDescriptor {
-        let mut d = nexus::ServiceDescriptor::new("oracle:runtime", "oracle", "0.1.0");
-        d.authority_scopes = vec!["oracle:runtime.decisions".into()];
+        let mut d = nexus::ServiceDescriptor::new("oracle:runtime", "oracle", env!("CARGO_PKG_VERSION"));
+        // Deciding for a subject is the shared family `agent.decisions`, partitioned per subject (NEXUS §7, AUTH-005).
+        d.authority_scopes = vec![nexus::ownership::family::DECISIONS.into()];
         d.capabilities = [
             nexus::cap::STATE_QUERY,
             nexus::cap::HISTORY_READ,
@@ -607,6 +617,8 @@ impl nexus::Provider for DecisionRuntime {
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.get_frontier("oracle")? })
     }
 
+    /// A submitted intent begins a decision job: `action_type` `decision.begin` with `provider_id` and a
+    /// `context` (a `DecisionContext` as data). Anything else is refused with a receipt, not accepted and dropped.
     fn submit(&mut self, intent: &nexus::Intent) -> Result<nexus::Receipt> {
         let hash = intent.payload_hash();
         if let Some((prev_hash, prev_rec)) = self.nexus_receipts.get(&intent.operation_id) {
@@ -615,20 +627,55 @@ impl nexus::Provider for DecisionRuntime {
             }
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} reused with different payload", intent.operation_id)));
         }
-        let mut r = nexus::Receipt::new(&intent.operation_id, nexus::Status::Accepted);
+        let mut r = nexus::Receipt::new(&intent.operation_id, nexus::Status::Rejected);
         r.authority_revision = Some(format!("r{}", self.traces.len()));
+        if intent.action_type != "decision.begin" {
+            r.code = Some(ErrorCode::Unsupported);
+            r.message = format!("oracle begins decision jobs (decision.begin); not {}", intent.action_type);
+        } else {
+            match self.begin_from_parameters(&intent.parameters) {
+                Ok(job_id) => {
+                    r.status = nexus::Status::Accepted;
+                    r.external_task_id = Some(job_id.clone());
+                    r.message = format!("job {job_id} began");
+                }
+                Err(e) => {
+                    r.code = Some(e.code);
+                    r.message = e.message;
+                }
+            }
+        }
         self.nexus_receipts.insert(intent.operation_id.clone(), (hash, r.clone()));
         Ok(r)
     }
 
     fn status(&self, operation_id: &str) -> Result<nexus::Receipt> {
-        self.nexus_receipts
+        let (_, r) = self
+            .nexus_receipts
             .get(operation_id)
-            .map(|(_, r)| r.clone())
-            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown operation {operation_id}")))
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown operation {operation_id}")))?;
+        let mut out = r.clone();
+        if let Some(job_id) = &r.external_task_id {
+            if let Some(job) = self.jobs.get(job_id) {
+                out.status = match job.status {
+                    JobStatus::Running | JobStatus::WaitingInput => nexus::Status::Running,
+                    JobStatus::Completed | JobStatus::Partial => nexus::Status::Completed,
+                    JobStatus::Failed | JobStatus::Unsupported | JobStatus::BudgetExhausted | JobStatus::Expired => nexus::Status::Failed,
+                    JobStatus::Cancelled => nexus::Status::Cancelled,
+                    JobStatus::Queued => nexus::Status::Queued,
+                };
+                out.message = format!("job {job_id} {}", job.status.as_str());
+            }
+        }
+        Ok(out)
     }
 
     fn cancel(&mut self, operation_id: &str, reason: &str) -> Result<nexus::Receipt> {
+        if let Some((_, r)) = self.nexus_receipts.get(operation_id) {
+            if let Some(job_id) = r.external_task_id.clone() {
+                self.cancel_job(&job_id)?;
+            }
+        }
         let (_, r) = self
             .nexus_receipts
             .get_mut(operation_id)

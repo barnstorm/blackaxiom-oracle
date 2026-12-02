@@ -383,6 +383,8 @@ fn d30_edict_phase6_decision_hook_integration() {
 
     // NEXUS common protocol conformance on ORACLE
     let mut rt = DecisionRuntime::new(1);
+    rt.register_provider(Box::new(UtilityProvider::new("native:utility", UtilityEvaluator::default()).unwrap())).unwrap();
+    // A submitted intent begins a real job: the receipt is checked on what the runtime did.
     let intent = nexus::Intent {
         operation_id: "oracle:op:1".into(),
         issuer_id: "host:test".into(),
@@ -392,9 +394,15 @@ fn d30_edict_phase6_decision_hook_integration() {
         effective_tick: None,
         expected_revision: None,
         execution_epoch: None,
-        parameters: Value::map([("k", 1.into())]),
+        parameters: Value::map([
+            ("provider_id", "native:utility".into()),
+            ("context", DecisionContext::new("job:conformance", "agent:1", DecisionStage::ActionSelection, 1, 1).to_value()),
+        ]),
     };
     nexus::conformance::check_submission_contract(&mut rt, &intent).unwrap();
+    let began = nexus::Provider::status(&rt, "oracle:op:1").unwrap();
+    assert_eq!(began.external_task_id.as_deref(), Some("job:conformance"), "{began:?}");
+    assert_eq!(nexus::Provider::submit(&mut rt, &nexus::Intent { operation_id: "oracle:op:2".into(), action_type: "oracle:ping".into(), ..intent.clone() }).unwrap().status, nexus::Status::Rejected);
     nexus::conformance::check_stale_cursor(&rt).unwrap();
     nexus::conformance::check_filtered_cursor(&rt, "restricted").unwrap();
 }
