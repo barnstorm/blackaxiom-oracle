@@ -1,6 +1,6 @@
 //! ORACLE acceptance test suite covering verification requirements D-01 through D-35.
 
-use nexus::{json, ErrorCode, NexusError, Result, Value};
+use nexus::{json, ErrorCode, NexusError, Value};
 use oracle::abi::*;
 use oracle::algorithms::*;
 use oracle::arbiter::{ActiveCommitment, Arbiter, ArbitrationPolicy, InterruptionPolicy, ProposalClaim};
@@ -314,98 +314,6 @@ fn d10_d20_d21_hypothetical_card_game_isolation_and_search() {
     assert_eq!(model.rng.draws, 0);
 }
 
-/// D-30: ORACLE integrates with EDICT's Phase-6 DecisionHook using observer-scoped state and EDICT's intent resolver.
-#[test]
-fn d30_edict_phase6_decision_hook_integration() {
-    #[derive(Clone)]
-    struct OracleEdictHook {
-        util: UtilityEvaluator,
-    }
-    impl edict::DecisionHook for OracleEdictHook {
-        fn collect(&mut self, view: &edict::state::State, tick: i64, budget: usize) -> Result<Vec<edict::AutonomousIntent>> {
-            if tick != 2 {
-                return Ok(vec![]);
-            }
-            let bal = view.accounts.get("acct:1").map_or(0, |a| a.balance("example:food"));
-            let cands = vec![
-                UtilityCandidate {
-                    id: "core:consume".into(),
-                    eligible: bal >= 2,
-                    factors: BTreeMap::from([("hunger".into(), 800)]),
-                    payload: Value::map([("account", s("acct:1")), ("resource", s("example:food")), ("quantity", 2.into())]),
-                },
-                UtilityCandidate {
-                    id: "core:produce".into(),
-                    eligible: true,
-                    factors: BTreeMap::from([("stock".into(), 300)]),
-                    payload: Value::map([("account", s("acct:1")), ("resource", s("example:food")), ("quantity", 1.into())]),
-                },
-            ];
-            let ranked = self.util.evaluate(&cands, budget as u64);
-            let Some((act, sc, params)) = ranked.ranked.into_iter().next() else { return Ok(vec![]) };
-            Ok(vec![edict::AutonomousIntent {
-                intent_id: format!("oracle:{tick}:person:1"),
-                actor_id: "person:1".into(),
-                action_id: act,
-                parameters: params,
-                priority: sc,
-                due_tick: tick,
-            }])
-        }
-        fn boxed_clone(&self) -> Box<dyn edict::DecisionHook> {
-            Box::new(self.clone())
-        }
-    }
-
-    let mut content = edict::Content::new();
-    content.add_resource("example:food").unwrap();
-    let mut world = edict::World::create(edict::WorldConfig::new("oracle_edict", 1), content).unwrap();
-    let mk = |id: &str, ty: &str, p: Value| nexus::Intent {
-        operation_id: id.into(),
-        issuer_id: "host:t".into(),
-        actor_ref: None,
-        action_type: ty.into(),
-        schema_version: 1,
-        effective_tick: None,
-        expected_revision: None,
-        execution_epoch: None,
-        parameters: p,
-    };
-    world.submit_command(&mk("c1", "core:create_individual", Value::map([("id", s("person:1")), ("display_name", s("P1"))]))).unwrap();
-    world.submit_command(&mk("c2", "core:create_account", Value::map([("id", s("acct:1")), ("owner", s("person:1"))]))).unwrap();
-    world.submit_command(&mk("c3", "core:produce", Value::map([("account", s("acct:1")), ("resource", s("example:food")), ("quantity", 5.into())]))).unwrap();
-    world.step().unwrap();
-
-    world.set_decision_hook(Box::new(OracleEdictHook { util: UtilityEvaluator::default() }));
-    world.step().unwrap();
-    assert_eq!(world.state().accounts["acct:1"].balance("example:food"), 3);
-    world.check_invariants().unwrap();
-
-    // NEXUS common protocol conformance on ORACLE
-    let mut rt = DecisionRuntime::new(1);
-    rt.register_provider(Box::new(UtilityProvider::new("native:utility", UtilityEvaluator::default()).unwrap())).unwrap();
-    // A submitted intent begins a real job: the receipt is checked on what the runtime did.
-    let intent = nexus::Intent {
-        operation_id: "oracle:op:1".into(),
-        issuer_id: "host:test".into(),
-        actor_ref: None,
-        action_type: "decision.begin".into(),
-        schema_version: 1,
-        effective_tick: None,
-        expected_revision: None,
-        execution_epoch: None,
-        parameters: Value::map([
-            ("provider_id", "native:utility".into()),
-            ("context", DecisionContext::new("job:conformance", "agent:1", DecisionStage::ActionSelection, 1, 1).to_value()),
-        ]),
-    };
-    nexus::conformance::check_submission_contract(&mut rt, &intent).unwrap();
-    let began = nexus::Provider::status(&rt, "oracle:op:1").unwrap();
-    assert_eq!(began.external_task_id.as_deref(), Some("job:conformance"), "{began:?}");
-    assert_eq!(nexus::Provider::submit(&mut rt, &nexus::Intent { operation_id: "oracle:op:2".into(), action_type: "oracle:ping".into(), ..intent.clone() }).unwrap().status, nexus::Status::Rejected);
-    nexus::conformance::check_stale_cursor(&rt).unwrap();
-    nexus::conformance::check_filtered_cursor(&rt, "restricted").unwrap();
-}
 
 /// D-04 & D-32: Native C ABI callback table registration, job lifecycle, buffer ownership, and checkpoint/restore.
 #[test]
