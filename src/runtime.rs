@@ -587,14 +587,19 @@ impl nexus::Provider for DecisionRuntime {
         })
     }
 
-    fn read_events(&self, after: nexus::Cursor, limit: usize, observer: &nexus::Observer) -> Result<nexus::provider::EventPage> {
-        let head = self.traces.len() as u64;
-        if after > head {
-            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor {after} beyond head {head}")));
+    /// The decision journal (NEXUS §10): one event per completed decision job, read through the contract (NEXUS §8).
+    fn read_events(&self, scope: &str, after: nexus::Cursor, through: Option<nexus::Cursor>, filter: &nexus::EventFilter, observer: &nexus::Observer, limit: usize) -> Result<nexus::provider::EventPage> {
+        if scope != nexus::journal::DECISION {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("the runtime keeps the {} journal, not {scope}", nexus::journal::DECISION)));
         }
-        let slice = &self.traces[after as usize..];
-        let slice = &slice[..slice.len().min(limit)];
-        let next_cursor = after + slice.len() as u64;
+        let head = self.traces.len() as u64;
+        let through = through.unwrap_or(head);
+        if after > head || through > head {
+            return Err(NexusError::new(ErrorCode::StaleCursor, format!("cursor beyond the journal head {head}")));
+        }
+        let end = through.min(after.saturating_add(limit as u64));
+        let slice = &self.traces[after as usize..end as usize];
+        let next_cursor = end;
         let events = slice
             .iter()
             .enumerate()
@@ -613,6 +618,7 @@ impl nexus::Provider for DecisionRuntime {
                 visibility: "public".into(),
                 schema_version: 1,
             })
+            .filter(|e| filter.matches(e))
             .collect();
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.get_frontier("oracle")? })
     }
