@@ -99,9 +99,9 @@ fn d03_d13_d14_d22_d23_algorithms_direct_and_resumable() {
 
     // 2. Resumable GOAP: sliced search == unsliced search (D-14) + budget exhaustion vs proven infeasibility (D-23)
     let actions = vec![
-        GoapAction { id: "get_axe".into(), cost: 1, preconditions: GoapState::new(), effects: GoapState::from([("has_axe".into(), true.into())]) },
-        GoapAction { id: "chop_wood".into(), cost: 2, preconditions: GoapState::from([("has_axe".into(), true.into())]), effects: GoapState::from([("has_wood".into(), true.into())]) },
-        GoapAction { id: "build_fire".into(), cost: 1, preconditions: GoapState::from([("has_wood".into(), true.into())]), effects: GoapState::from([("warm".into(), true.into())]) },
+        GoapAction::exact("get_axe", 1, GoapState::new(), GoapState::from([("has_axe".into(), true.into())])),
+        GoapAction::exact("chop_wood", 2, GoapState::from([("has_axe".into(), true.into())]), GoapState::from([("has_wood".into(), true.into())])),
+        GoapAction::exact("build_fire", 1, GoapState::from([("has_wood".into(), true.into())]), GoapState::from([("warm".into(), true.into())])),
     ];
     let init = GoapState::from([("has_axe".into(), false.into()), ("has_wood".into(), false.into()), ("warm".into(), false.into())]);
     let goal = GoapState::from([("warm".into(), true.into())]);
@@ -152,17 +152,17 @@ fn d03_d13_d14_d22_d23_algorithms_direct_and_resumable() {
     assert_eq!(tick_bt(&bt, &st, &mut act), BtStatus::Success);
     assert_eq!(act.as_deref(), Some("cover"));
 
-    // 5. CSP solver: feasible, proven infeasible, and budget exhausted
+    // 5. CSP solver: feasible and proven infeasible (budget exhausted: or02_or03.rs, or01_typed.rs)
     let csp = CspProblem {
         domains: BTreeMap::from([("a".into(), vec![1, 2, 3]), ("b".into(), vec![1, 2, 3])]),
         constraints: vec![Constraint::LessThan("a".into(), "b".into()), Constraint::NotEqual("a".into(), "b".into())],
     };
-    assert!(matches!(solve_csp(&csp, 100), CspOutcome::Feasible { .. }));
+    assert!(matches!(solve_csp(&csp, 100).unwrap(), CspOutcome::Feasible { .. }));
     let bad_csp = CspProblem {
         domains: BTreeMap::from([("a".into(), vec![5]), ("b".into(), vec![2])]),
         constraints: vec![Constraint::LessThan("a".into(), "b".into())],
     };
-    assert!(matches!(solve_csp(&bad_csp, 100), CspOutcome::ProvenInfeasible { .. }));
+    assert!(matches!(solve_csp(&bad_csp, 100).unwrap(), CspOutcome::ProvenInfeasible { .. }));
 }
 
 /// D-08, D-15, D-16, D-17, D-24, D-25, D-26, D-27, D-28, D-33, D-34:

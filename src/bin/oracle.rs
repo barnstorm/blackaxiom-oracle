@@ -25,8 +25,8 @@ fn run() -> Result<(), String> {
                 let init = GoapState::from([("has_wood".into(), false.into()), ("has_fire".into(), false.into())]);
                 let goal = GoapState::from([("has_fire".into(), true.into())]);
                 let actions = vec![
-                    GoapAction { id: "gather_wood".into(), cost: 2, preconditions: GoapState::new(), effects: GoapState::from([("has_wood".into(), true.into())]) },
-                    GoapAction { id: "light_fire".into(), cost: 1, preconditions: GoapState::from([("has_wood".into(), true.into())]), effects: GoapState::from([("has_fire".into(), true.into())]) },
+                    GoapAction::exact("gather_wood", 2, GoapState::new(), GoapState::from([("has_wood".into(), true.into())])),
+                    GoapAction::exact("light_fire", 1, GoapState::from([("has_wood".into(), true.into())]), GoapState::from([("has_fire".into(), true.into())])),
                 ];
                 let out = plan_goap(init, goal, actions, 64).map_err(|e| e.message)?;
                 println!("{out:?}");
@@ -36,7 +36,7 @@ fn run() -> Result<(), String> {
                     domains: BTreeMap::from([("x".into(), vec![1, 2, 3]), ("y".into(), vec![1, 2, 3])]),
                     constraints: vec![Constraint::LessThan("x".into(), "y".into()), Constraint::SumAtMost(vec!["x".into(), "y".into()], 4)],
                 };
-                println!("{:?}", solve_csp(&prob, 100));
+                println!("{:?}", solve_csp(&prob, 100).map_err(|e| e.message)?);
             }
             other => return Err(format!("unknown eval mode {other}")),
         },

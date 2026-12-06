@@ -152,26 +152,309 @@ impl DecisionProvider for UtilityProvider {
 
 pub type GoapState = BTreeMap<String, Value>;
 
+/// An ordered comparison between two integer facts (OR-01.T2: "A plan can evaluate a relation between two
+/// permitted state values").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompareOp {
+    Less,
+    LessOrEqual,
+    Greater,
+    GreaterOrEqual,
+    Equal,
+    NotEqual,
+}
+
+impl CompareOp {
+    /// Whether `left op right` holds.
+    pub fn holds(self, left: i64, right: i64) -> bool {
+        match self {
+            CompareOp::Less => left < right,
+            CompareOp::LessOrEqual => left <= right,
+            CompareOp::Greater => left > right,
+            CompareOp::GreaterOrEqual => left >= right,
+            CompareOp::Equal => left == right,
+            CompareOp::NotEqual => left != right,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CompareOp::Less => "less",
+            CompareOp::LessOrEqual => "less_or_equal",
+            CompareOp::Greater => "greater",
+            CompareOp::GreaterOrEqual => "greater_or_equal",
+            CompareOp::Equal => "equal",
+            CompareOp::NotEqual => "not_equal",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        [
+            CompareOp::Less,
+            CompareOp::LessOrEqual,
+            CompareOp::Greater,
+            CompareOp::GreaterOrEqual,
+            CompareOp::Equal,
+            CompareOp::NotEqual,
+        ]
+        .into_iter()
+        .find(|op| op.as_str() == s)
+        .ok_or_else(|| bad(&format!("unknown comparison {s:?}")))
+    }
+}
+
+/// One condition on a state (spec 16; OR-01.T1, T2). `Is` is the exact equality the library has always had:
+/// the fact is present and equals the value. The others are ordered comparisons of integer facts, with a literal
+/// (`AtLeast`, `AtMost`: a numeric threshold) or with another fact (`Compare`).
+///
+/// Unknown values have a defined behaviour (OR-01.T2): a comparison is false when a fact it names is absent from
+/// the state, holds `Value::Unknown`, or is not an integer. A fact that is read as a number here is refused, with
+/// `InvalidSchema`, when the problem gives it another type anywhere (`GoapSearch::new`).
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Condition {
+    Is(String, Value),
+    AtLeast(String, i64),
+    AtMost(String, i64),
+    Compare(String, CompareOp, String),
+}
+
+impl Condition {
+    /// Whether the condition holds on `state`.
+    pub fn holds(&self, state: &GoapState) -> bool {
+        match self {
+            Condition::Is(fact, value) => state.get(fact) == Some(value),
+            Condition::AtLeast(fact, than) => integer(state, fact).is_some_and(|n| n >= *than),
+            Condition::AtMost(fact, than) => integer(state, fact).is_some_and(|n| n <= *than),
+            Condition::Compare(left, op, right) => match (integer(state, left), integer(state, right)) {
+                (Some(l), Some(r)) => op.holds(l, r),
+                _ => false,
+            },
+        }
+    }
+
+    /// The facts this condition reads as numbers.
+    fn numeric_facts(&self) -> Vec<&str> {
+        match self {
+            Condition::Is(..) => Vec::new(),
+            Condition::AtLeast(fact, _) | Condition::AtMost(fact, _) => vec![fact.as_str()],
+            Condition::Compare(left, _, right) => vec![left.as_str(), right.as_str()],
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Condition::Is(fact, value) => format!("Is({fact}, {value:?})"),
+            Condition::AtLeast(fact, than) => format!("AtLeast({fact}, {than})"),
+            Condition::AtMost(fact, than) => format!("AtMost({fact}, {than})"),
+            Condition::Compare(left, op, right) => format!("Compare({left}, {}, {right})", op.as_str()),
+        }
+    }
+
+    /// As data: `{fact, value}` for `Is`, `{fact, at_least}` or `{fact, at_most}`, `{left, op, right}`.
+    pub fn to_value(&self) -> Value {
+        match self {
+            Condition::Is(fact, value) => Value::map([("fact", fact.as_str().into()), ("value", value.clone())]),
+            Condition::AtLeast(fact, than) => Value::map([("fact", fact.as_str().into()), ("at_least", Value::Int(*than))]),
+            Condition::AtMost(fact, than) => Value::map([("fact", fact.as_str().into()), ("at_most", Value::Int(*than))]),
+            Condition::Compare(left, op, right) => {
+                Value::map([("left", left.as_str().into()), ("op", op.as_str().into()), ("right", right.as_str().into())])
+            }
+        }
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let fact = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+        if let (Some(left), Some(op), Some(right)) = (fact("left"), v.get("op").and_then(Value::as_str), fact("right")) {
+            return Ok(Condition::Compare(left, CompareOp::parse(op)?, right));
+        }
+        match (fact("fact"), v.get("at_least").and_then(Value::as_int), v.get("at_most").and_then(Value::as_int), v.get("value")) {
+            (Some(f), Some(n), _, _) => Ok(Condition::AtLeast(f, n)),
+            (Some(f), _, Some(n), _) => Ok(Condition::AtMost(f, n)),
+            (Some(f), None, None, Some(value)) => Ok(Condition::Is(f, value.clone())),
+            _ => Err(bad(&format!("not a condition: {v:?}"))),
+        }
+    }
+}
+
+/// A goal: the conditions that must all hold on a state for a plan to have reached it. From a `GoapState`
+/// (the compatible mode: each entry an exact `Is`) or from a list of `Condition`s.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Goal(pub Vec<Condition>);
+
+impl From<GoapState> for Goal {
+    fn from(state: GoapState) -> Self {
+        Goal(state.into_iter().map(|(fact, value)| Condition::Is(fact, value)).collect())
+    }
+}
+
+impl From<Vec<Condition>> for Goal {
+    fn from(conditions: Vec<Condition>) -> Self {
+        Goal(conditions)
+    }
+}
+
+impl Goal {
+    /// The conditions, all of which must hold.
+    pub fn conditions(&self) -> &[Condition] {
+        &self.0
+    }
+}
+
+/// The integer a fact holds, when it holds a known one.
+fn integer(state: &GoapState, fact: &str) -> Option<i64> {
+    match state.get(fact) {
+        Some(Value::Int(n)) => Some(*n),
+        _ => None,
+    }
+}
+
+/// One effect of an action on a state (spec 16; OR-01.T1). `Set` is the assignment the library has always had.
+/// `Add` is an arithmetic transformation: the fact's integer plus `delta`, saturating at the declared minimum
+/// and maximum or, where none is declared, at the integer type's bounds.
+///
+/// Unknown values have a defined behaviour (OR-01.T2): an `Add` to an absent fact, or one holding
+/// `Value::Unknown`, starts from zero; so does one to a fact of another type, though a problem that can give a
+/// number's fact another type is refused (`GoapSearch::new`). An `Add` whose minimum exceeds its maximum is
+/// refused there too; applied directly, the maximum wins.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    Set(String, Value),
+    Add { fact: String, delta: i64, min: Option<i64>, max: Option<i64> },
+}
+
+impl Effect {
+    /// Applies the effect to `state` in place.
+    pub fn apply(&self, state: &mut GoapState) {
+        match self {
+            Effect::Set(fact, value) => {
+                state.insert(fact.clone(), value.clone());
+            }
+            Effect::Add { fact, delta, min, max } => {
+                let base = integer(state, fact).unwrap_or(0);
+                let next = base.saturating_add(*delta).max(min.unwrap_or(i64::MIN)).min(max.unwrap_or(i64::MAX));
+                state.insert(fact.clone(), Value::Int(next));
+            }
+        }
+    }
+
+    /// The facts this effect reads or writes as numbers.
+    fn numeric_facts(&self) -> Vec<&str> {
+        match self {
+            Effect::Set(..) => Vec::new(),
+            Effect::Add { fact, .. } => vec![fact.as_str()],
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Effect::Set(fact, value) => format!("Set({fact}, {value:?})"),
+            Effect::Add { fact, delta, .. } => format!("Add({fact}, {delta})"),
+        }
+    }
+}
+
+/// One planning action. `preconditions` are the `Condition`s that must all hold for the action to apply, and
+/// `effects` the `Effect`s it applies in order. `requires_present` declares that the action applies only where
+/// every fact it compares or adds to is present: otherwise a comparison on an unknown value is false and an
+/// `Add` to one starts from zero (OR-01.T2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GoapAction {
     pub id: String,
     pub cost: i64,
-    pub preconditions: GoapState,
-    pub effects: GoapState,
+    pub preconditions: Vec<Condition>,
+    pub effects: Vec<Effect>,
+    pub requires_present: bool,
 }
 
 impl GoapAction {
-    pub fn applicable(&self, state: &GoapState) -> bool {
-        self.preconditions.iter().all(|(k, v)| state.get(k) == Some(v))
+    /// An action in the compatible mode: each precondition entry an exact `Is`, each effect entry a `Set`.
+    pub fn exact(id: &str, cost: i64, preconditions: GoapState, effects: GoapState) -> Self {
+        GoapAction {
+            id: id.into(),
+            cost,
+            preconditions: preconditions.into_iter().map(|(fact, value)| Condition::Is(fact, value)).collect(),
+            effects: effects.into_iter().map(|(fact, value)| Effect::Set(fact, value)).collect(),
+            requires_present: false,
+        }
     }
 
+    pub fn applicable(&self, state: &GoapState) -> bool {
+        self.preconditions.iter().all(|c| c.holds(state))
+            && (!self.requires_present || self.numeric_facts().iter().all(|f| integer(state, f).is_some()))
+    }
+
+    /// The state after the action's effects, in order. The input is not mutated.
     pub fn apply(&self, state: &GoapState) -> GoapState {
         let mut next = state.clone();
-        for (k, v) in &self.effects {
-            next.insert(k.clone(), v.clone());
+        for e in &self.effects {
+            e.apply(&mut next);
         }
         next
     }
+
+    /// The facts this action compares or adds to.
+    pub fn numeric_facts(&self) -> Vec<&str> {
+        let mut facts: Vec<&str> = self.preconditions.iter().flat_map(Condition::numeric_facts).collect();
+        facts.extend(self.effects.iter().flat_map(Effect::numeric_facts));
+        facts
+    }
+}
+
+/// Refuses what the defined behaviour cannot make sense of, before any step is spent: a negative cost, an `Add`
+/// whose minimum exceeds its maximum, and a fact read as a number that the problem gives another type (OR-01.T2:
+/// "a type mismatch ... is refused when the action is defined or validated, with a named code"). A fact is given a
+/// type by the initial state or by any action's assignment; a number's fact must be an integer or `Unknown`
+/// there. The code is `InvalidSchema` and the message names the action or goal, the condition or effect, the
+/// fact and the type held.
+fn validate_problem(initial: &GoapState, goal: &[Condition], actions: &[GoapAction]) -> Result<()> {
+    let mut assigned: Vec<(&str, &Value, &str)> = Vec::new();
+    let is_integer_or_unknown = |v: &Value| matches!(v, Value::Int(_) | Value::Unknown);
+    for a in actions {
+        if a.cost < 0 {
+            return Err(bad(&format!("GOAP action {} has negative cost {}", a.id, a.cost)));
+        }
+        for e in &a.effects {
+            match e {
+                Effect::Set(fact, value) => assigned.push((fact.as_str(), value, a.id.as_str())),
+                Effect::Add { fact, min: Some(lo), max: Some(hi), .. } if lo > hi => {
+                    return Err(bad(&format!("GOAP action {}: Add to {fact} has minimum {lo} above maximum {hi}", a.id)));
+                }
+                _ => {}
+            }
+        }
+    }
+    let check = |owner: &str, what: &str, fact: &str| -> Result<()> {
+        if let Some(v) = initial.get(fact) {
+            if !is_integer_or_unknown(v) {
+                return Err(bad(&format!("GOAP {owner}: {what} needs an integer fact, but {fact} holds {v:?} in the initial state")));
+            }
+        }
+        for (f, v, setter) in &assigned {
+            if *f == fact && !is_integer_or_unknown(v) {
+                return Err(bad(&format!("GOAP {owner}: {what} needs an integer fact, but action {setter} assigns {v:?} to {fact}")));
+            }
+        }
+        Ok(())
+    };
+    for a in actions {
+        let owner = format!("action {}", a.id);
+        for c in &a.preconditions {
+            for f in c.numeric_facts() {
+                check(&owner, &c.describe(), f)?;
+            }
+        }
+        for e in &a.effects {
+            for f in e.numeric_facts() {
+                check(&owner, &e.describe(), f)?;
+            }
+        }
+    }
+    for c in goal {
+        for f in c.numeric_facts() {
+            check("goal", &c.describe(), f)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,7 +470,7 @@ pub enum GoapOutcome {
 #[derive(Clone, Debug)]
 pub struct GoapSearch {
     actions: Vec<GoapAction>,
-    goal: GoapState,
+    goal: Goal,
     /// Priority queue: (f_cost, g_cost, path, state)
     open: BTreeSet<(i64, i64, Vec<String>, GoapState)>,
     best_g: BTreeMap<GoapState, i64>,
@@ -196,12 +479,12 @@ pub struct GoapSearch {
 }
 
 impl GoapSearch {
-    pub fn new(initial: GoapState, goal: GoapState, mut actions: Vec<GoapAction>) -> Result<Self> {
-        for a in &actions {
-            if a.cost < 0 {
-                return Err(bad(&format!("GOAP action {} has negative cost {}", a.id, a.cost)));
-            }
-        }
+    /// A search from `initial` to a state that holds every goal condition: a `Goal`, from a `GoapState`
+    /// whose entries are exact equalities (the compatible mode) or from a list of `Condition`s. The actions
+    /// and the goal are validated against the problem first (`validate_problem`).
+    pub fn new(initial: GoapState, goal: impl Into<Goal>, mut actions: Vec<GoapAction>) -> Result<Self> {
+        let goal = goal.into();
+        validate_problem(&initial, goal.conditions(), &actions)?;
         actions.sort_by(|a, b| a.id.cmp(&b.id));
         let h = heuristic(&initial, &goal);
         let mut open = BTreeSet::new();
@@ -228,7 +511,7 @@ impl GoapSearch {
             }
             self.expansions += 1;
             used += 1;
-            if self.goal.iter().all(|(k, v)| state.get(k) == Some(v)) {
+            if self.goal.conditions().iter().all(|c| c.holds(&state)) {
                 let res = GoapOutcome::Solved { plan: path, cost: g, expansions: self.expansions };
                 self.finished = Some(res.clone());
                 return res;
@@ -255,15 +538,27 @@ impl GoapSearch {
 /// The admissible heuristic (spec 16.1: "bounded search with an admissible heuristic when optimality is
 /// requested"): zero, so the search is uniform-cost by action cost and the first goal state popped is a
 /// minimum-cost one, with zero-cost actions and with actions that take several goal facts at once. A count
-/// of unsatisfied goal facts is not admissible in either case (OR-01.T3).
-fn heuristic(_state: &GoapState, _goal: &GoapState) -> i64 {
+/// of unsatisfied goal facts is not admissible in either case (OR-01.T3). A typed goal has no distance to
+/// measure either: a threshold or a relation between two facts is met or not.
+fn heuristic(_state: &GoapState, _goal: &Goal) -> i64 {
     0
 }
 
 /// Direct one-shot GOAP planning helper (D-03).
-pub fn plan_goap(initial: GoapState, goal: GoapState, actions: Vec<GoapAction>, max_expansions: u64) -> Result<GoapOutcome> {
+pub fn plan_goap(initial: GoapState, goal: impl Into<Goal>, actions: Vec<GoapAction>, max_expansions: u64) -> Result<GoapOutcome> {
     let mut s = GoapSearch::new(initial, goal, actions)?;
     Ok(s.step(max_expansions))
+}
+
+/// The goal as data in a context payload: a map of fact values (the compatible mode, each entry an exact `Is`),
+/// or a list of conditions in `Condition::to_value`'s form.
+fn goal_from_value(v: Option<&Value>) -> Result<Goal> {
+    match v {
+        None | Some(Value::Null) => Ok(Goal::default()),
+        Some(Value::Map(m)) => Ok(Goal::from(m.clone())),
+        Some(Value::List(items)) => Ok(Goal(items.iter().map(Condition::from_value).collect::<Result<_>>()?)),
+        Some(other) => Err(bad(&format!("GOAP goal must be a map of fact values or a list of conditions, not {other:?}"))),
+    }
 }
 
 /// Resumable GOAP `DecisionProvider` (Phase 3 / D-14).
@@ -290,7 +585,7 @@ impl DecisionProvider for GoapProvider {
 
     fn begin(&mut self, ctx: &DecisionContext) -> Result<()> {
         let init = ctx.payload.get("initial").and_then(Value::as_map).cloned().unwrap_or_default();
-        let goal = ctx.payload.get("goal").and_then(Value::as_map).cloned().unwrap_or_default();
+        let goal = goal_from_value(ctx.payload.get("goal"))?;
         let search = GoapSearch::new(init, goal, self.actions.clone())?;
         self.jobs.insert(ctx.job_id.clone(), (ctx.clone(), search));
         Ok(())
@@ -681,6 +976,16 @@ pub enum Constraint {
     SumAtMost(Vec<String>, i64),
 }
 
+impl Constraint {
+    /// The variables the constraint names.
+    pub fn variables(&self) -> Vec<&str> {
+        match self {
+            Constraint::NotEqual(a, b) | Constraint::LessThan(a, b) => vec![a.as_str(), b.as_str()],
+            Constraint::SumAtMost(vs, _) => vs.iter().map(String::as_str).collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CspProblem {
     pub domains: BTreeMap<String, Vec<i64>>,
@@ -694,7 +999,20 @@ pub enum CspOutcome {
     BudgetExhausted { steps: u64 },
 }
 
-pub fn solve_csp(problem: &CspProblem, step_budget: u64) -> CspOutcome {
+/// Solves `problem` within `step_budget` assignment steps. A constraint that names a variable outside the
+/// problem's domains is refused before any step is spent, with `UnknownReference` naming the variable
+/// (OR-01.T2: it used to be skipped, and the first assignment returned as if it did not exist).
+pub fn solve_csp(problem: &CspProblem, step_budget: u64) -> Result<CspOutcome> {
+    for c in &problem.constraints {
+        for var in c.variables() {
+            if !problem.domains.contains_key(var) {
+                return Err(NexusError::new(
+                    ErrorCode::UnknownReference,
+                    format!("CSP constraint {c:?} names variable {var}, which is not in the problem's domains"),
+                ));
+            }
+        }
+    }
     let vars: Vec<String> = problem.domains.keys().cloned().collect();
     let mut assign: BTreeMap<String, i64> = BTreeMap::new();
     let mut steps = 0u64;
@@ -763,9 +1081,9 @@ pub fn solve_csp(problem: &CspProblem, step_budget: u64) -> CspOutcome {
         Bt::Fail
     }
 
-    match backtrack(0, &vars, problem, &mut assign, &mut steps, step_budget) {
+    Ok(match backtrack(0, &vars, problem, &mut assign, &mut steps, step_budget) {
         Bt::Found => CspOutcome::Feasible { assignment: assign, steps },
         Bt::Fail => CspOutcome::ProvenInfeasible { steps },
         Bt::Budget => CspOutcome::BudgetExhausted { steps },
-    }
+    })
 }

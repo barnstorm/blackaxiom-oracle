@@ -1,8 +1,12 @@
-//! BA-CAR-001, build lane `oracle-d`: OR-01 and OR-03 demonstrated with the methods that exist. No line
-//! under `src/` changes: the library is frozen (D4 (a)), and these tests add no machinery. OR-01: a
-//! numeric threshold held as derived symbolic facts through the exact-equality GOAP, and a relation between
-//! two values through the CSP (spec 16, spec 16.1). OR-03: a proposal's validity and the resource budget at
-//! the arbiter (spec 13, spec 10); the lane puts that test in this file.
+//! BA-CAR-001, build lane `oracle-d`: OR-01 and OR-03 demonstrated with the methods that existed, when the
+//! library was frozen (D4 (a)): no line under `src/` changed for these tests, and they add no machinery.
+//! OR-01: a numeric threshold held as derived symbolic facts through the exact-equality GOAP, and a relation
+//! between two values through the CSP (spec 16, spec 16.1). OR-03: a proposal's validity and the resource
+//! budget at the arbiter (spec 13, spec 10); the lane puts that test in this file.
+//!
+//! Under D9 the library has since gained typed predicates and arithmetic effects (lane ORACLE-1,
+//! `tests/or01_typed.rs`). The exact-equality mode these tests use is unchanged, and the CSP's silence on a
+//! constraint that names an unknown variable, which a test here used to record, is replaced there by a refusal.
 
 use nexus::{Tick, Value};
 use oracle::algorithms::*;
@@ -11,9 +15,10 @@ use oracle::protocol::*;
 use std::collections::BTreeMap;
 
 /// OR-01.T1, by derived symbolic facts (spec 16: GOAP takes "Finite symbolic state, actions, goal, cost"
-/// and gives "Plan, partial plan, or search disposition"). The library matches a fact by exact equality and
-/// assigns an effect (`src/algorithms.rs:164-174`): it has no comparison and no arithmetic, so "at least 3
-/// wood" is not a goal it can read as a number. The domain derives the count into flags, one fact per
+/// and gives "Plan, partial plan, or search disposition"). In the exact-equality mode, the one this test uses,
+/// the library matches a fact by equality and assigns an effect (`Condition::Is`, `Effect::Set`), so "at
+/// least 3 wood" is not a goal of that mode: a goal names the exact value. (The typed comparisons and the
+/// arithmetic that read a number as a number are in `tests/or01_typed.rs`.) The domain derives the count into flags, one fact per
 /// threshold the content asks for: `wood_k` is true when the count is at least k. Each gather step needs the
 /// flag below it and sets its own; the goal is the flag `wood_3`, which is the threshold as a derived fact.
 /// `plan_goap` reaches it through the three transformations in order, enters the staircase where the count
@@ -23,11 +28,13 @@ use std::collections::BTreeMap;
 #[test]
 fn or01_t1_numeric_threshold_through_derived_facts() {
     // gather_k needs wood_(k-1) and sets wood_k; gather_1 needs nothing.
-    let gather = |k: i64, needs: Option<i64>| GoapAction {
-        id: format!("gather_{k}"),
-        cost: 1,
-        preconditions: needs.map_or_else(GoapState::new, |j| GoapState::from([(format!("wood_{j}"), true.into())])),
-        effects: GoapState::from([(format!("wood_{k}"), true.into())]),
+    let gather = |k: i64, needs: Option<i64>| {
+        GoapAction::exact(
+            &format!("gather_{k}"),
+            1,
+            needs.map_or_else(GoapState::new, |j| GoapState::from([(format!("wood_{j}"), true.into())])),
+            GoapState::from([(format!("wood_{k}"), true.into())]),
+        )
     };
     let actions = vec![gather(1, None), gather(2, Some(1)), gather(3, Some(2))];
     let by_id = |id: &str| actions.iter().find(|a| a.id == id).unwrap();
@@ -102,9 +109,10 @@ fn or01_t1_numeric_threshold_through_derived_facts() {
 /// OR-01.T2, by the CSP (spec 16: Constraints take "Variables, finite domains, constraints" and give an
 /// "Assignment, infeasibility proof, or unknown"; spec 16.1: "Constraint and optimization modules shall
 /// distinguish a feasible result, proven infeasibility, proven optimum, and exhausted search without
-/// proof"). The CSP is the one module of the library that relates two values to each other: `LessThan` and
-/// `NotEqual` each name two variables (`src/algorithms.rs:675-680`); GOAP, HTN, the rules, the FSM and the
-/// behaviour tree compare one fact with one value. With two three-value domains and both relations between
+/// proof"). The CSP relates two variables to each other: `LessThan` and `NotEqual` each name two variables.
+/// (When this was written it was the one module that did. GOAP now relates two facts as well, `Compare` in
+/// `tests/or01_typed.rs`; HTN, the rules, the FSM and the behaviour tree still compare one fact with one
+/// value.) With two three-value domains and both relations between
 /// the two variables, the assignment satisfies both, and every value is from its own domain. Each relation
 /// is checked in the direction written. A variable with an empty domain is proven infeasible, and no step
 /// is spent on the proof: there is no value to try.
@@ -116,7 +124,7 @@ fn or01_t2_a_relation_between_two_values_by_csp() {
         domains: BTreeMap::from([("x".into(), vec![1, 2, 3]), ("y".into(), vec![1, 2, 3])]),
         constraints: vec![less_x_y(), ne_x_y()],
     };
-    let (assignment, steps) = match solve_csp(&problem, 100) {
+    let (assignment, steps) = match solve_csp(&problem, 100).unwrap() {
         CspOutcome::Feasible { assignment, steps } => (assignment, steps),
         other => panic!("expected a feasible assignment, got {other:?}"),
     };
@@ -135,58 +143,17 @@ fn or01_t2_a_relation_between_two_values_by_csp() {
         domains: BTreeMap::from([("x".into(), vec![x]), ("y".into(), vec![y])]),
         constraints: vec![constraint],
     };
-    assert!(matches!(solve_csp(&one_each(2, 1, less_x_y()), 100), CspOutcome::ProvenInfeasible { .. }), "2 < 1 is false");
-    assert!(matches!(solve_csp(&one_each(1, 2, less_x_y()), 100), CspOutcome::Feasible { .. }), "1 < 2 is true");
-    assert!(matches!(solve_csp(&one_each(2, 2, ne_x_y()), 100), CspOutcome::ProvenInfeasible { .. }), "2 != 2 is false");
-    assert!(matches!(solve_csp(&one_each(2, 1, ne_x_y()), 100), CspOutcome::Feasible { .. }), "2 != 1 is true");
+    assert!(matches!(solve_csp(&one_each(2, 1, less_x_y()), 100).unwrap(), CspOutcome::ProvenInfeasible { .. }), "2 < 1 is false");
+    assert!(matches!(solve_csp(&one_each(1, 2, less_x_y()), 100).unwrap(), CspOutcome::Feasible { .. }), "1 < 2 is true");
+    assert!(matches!(solve_csp(&one_each(2, 2, ne_x_y()), 100).unwrap(), CspOutcome::ProvenInfeasible { .. }), "2 != 2 is false");
+    assert!(matches!(solve_csp(&one_each(2, 1, ne_x_y()), 100).unwrap(), CspOutcome::Feasible { .. }), "2 != 1 is true");
 
     // An empty domain is proven infeasible, with no step taken.
     let empty = CspProblem {
         domains: BTreeMap::from([("x".into(), vec![]), ("y".into(), vec![1, 2])]),
         constraints: vec![less_x_y()],
     };
-    assert_eq!(solve_csp(&empty, 100), CspOutcome::ProvenInfeasible { steps: 0 });
-}
-
-/// OR-01.T2, as the code stands today and not as a requirement. The evidence report lists this as a loose
-/// end for the owner (`src/algorithms.rs:699-727`); the test records it so that a change to it is seen, and
-/// the library is not changed here. A constraint may name a variable that is not in `domains`.
-/// `consistent` tests `NotEqual` and `LessThan` only when both their variables are assigned (`:703`,
-/// `:710`), and a variable outside `domains` is never assigned, so such a constraint is never checked: the
-/// solver returns the first assignment as if it did not exist. `SumAtMost` sums the variables it finds and
-/// skips the rest, so there the known variables still bind. Declaring the variable changes the answer,
-/// which is the contrast that shows the constraint was ignored.
-#[test]
-fn a_constraint_on_an_unknown_variable_is_silently_ignored_today() {
-    let constraints = || vec![Constraint::LessThan("ghost".into(), "x".into()), Constraint::NotEqual("y".into(), "ghost".into())];
-    let problem = |ghost: Option<i64>| {
-        let mut domains = BTreeMap::from([("x".into(), vec![1, 2]), ("y".into(), vec![1, 2])]);
-        if let Some(g) = ghost {
-            domains.insert("ghost".into(), vec![g]);
-        }
-        CspProblem { domains, constraints: constraints() }
-    };
-    // Today: ghost is not a variable of the problem, both constraints are skipped, and x = 1, y = 1 is
-    // returned although it breaks both if ghost is 1.
-    assert_eq!(
-        solve_csp(&problem(None), 100),
-        CspOutcome::Feasible { assignment: BTreeMap::from([("x".into(), 1), ("y".into(), 1)]), steps: 2 }
-    );
-    // Declared at 1, the same constraints rule that assignment out: x rises above ghost and y leaves its value.
-    assert_eq!(
-        solve_csp(&problem(Some(1)), 100),
-        CspOutcome::Feasible { assignment: BTreeMap::from([("ghost".into(), 1), ("x".into(), 2), ("y".into(), 2)]), steps: 5 }
-    );
-
-    // SumAtMost skips the unknown variable and keeps the constraint on the rest.
-    let capped = |vars: &[&str]| CspProblem {
-        domains: BTreeMap::from([("x".into(), vec![2])]),
-        constraints: vec![Constraint::SumAtMost(vars.iter().map(|v| v.to_string()).collect(), 1)],
-    };
-    // With x in the sum, x = 2 is over the cap of 1: the known variable binds, and it is proven infeasible.
-    assert!(matches!(solve_csp(&capped(&["x", "ghost"]), 100), CspOutcome::ProvenInfeasible { .. }));
-    // With only the unknown variable in the sum, the sum is empty, nothing binds, and x = 2 is returned.
-    assert_eq!(solve_csp(&capped(&["ghost"]), 100), CspOutcome::Feasible { assignment: BTreeMap::from([("x".into(), 2)]), steps: 1 });
+    assert_eq!(solve_csp(&empty, 100).unwrap(), CspOutcome::ProvenInfeasible { steps: 0 });
 }
 
 /// OR-03.T1, with the arbiter's validity (spec 13: the reference arbiter first removes "invalid, expired,

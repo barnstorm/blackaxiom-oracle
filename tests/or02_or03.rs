@@ -1,6 +1,8 @@
 //! BA-CAR-001, build lane `oracle-tests`: tests of the ORACLE library and the reference arbiter as they
-//! stand (no line under `src/` changes). OR-02: decisions under uncertainty (spec 16.1 MCTS, spec 15,
-//! spec 15.1). OR-03: temporal and resource feasibility (spec 13, spec 16.1 dispositions).
+//! stood (no line under `src/` changed for OR-02 and OR-03; OR-01.T3's heuristic was corrected under D9 in lane
+//! ORACLE-1, and the actions here are written in the typed form that lane gave the library). OR-02: decisions
+//! under uncertainty (spec 16.1 MCTS, spec 15, spec 15.1). OR-03: temporal and resource feasibility (spec 13,
+//! spec 16.1 dispositions).
 
 use nexus::{json, Value};
 use oracle::algorithms::*;
@@ -164,22 +166,22 @@ fn an_infeasible_result_is_distinct_from_a_budget_exhausted_one() {
         domains: BTreeMap::from([("a".into(), vec![5]), ("b".into(), vec![2])]),
         constraints: vec![Constraint::LessThan("a".into(), "b".into())],
     };
-    assert!(matches!(solve_csp(&infeasible, 1), CspOutcome::BudgetExhausted { .. }));
-    assert!(matches!(solve_csp(&infeasible, 100), CspOutcome::ProvenInfeasible { .. }));
+    assert!(matches!(solve_csp(&infeasible, 1).unwrap(), CspOutcome::BudgetExhausted { .. }));
+    assert!(matches!(solve_csp(&infeasible, 100).unwrap(), CspOutcome::ProvenInfeasible { .. }));
     // A feasible problem is BudgetExhausted at one step too: an exhausted budget says nothing about feasibility.
     let feasible = CspProblem {
         domains: BTreeMap::from([("a".into(), vec![1, 2, 3]), ("b".into(), vec![1, 2, 3])]),
         constraints: vec![Constraint::LessThan("a".into(), "b".into())],
     };
-    assert!(matches!(solve_csp(&feasible, 1), CspOutcome::BudgetExhausted { .. }));
-    assert!(matches!(solve_csp(&feasible, 100), CspOutcome::Feasible { .. }));
+    assert!(matches!(solve_csp(&feasible, 1).unwrap(), CspOutcome::BudgetExhausted { .. }));
+    assert!(matches!(solve_csp(&feasible, 100).unwrap(), CspOutcome::Feasible { .. }));
 
     // GOAP provider. An unreachable goal ends the job: completed, no decision, the proof named.
     // A budget of one expansion stops the job short: budget exhausted, and no proof claimed.
     let actions = vec![
-        GoapAction { id: "get_axe".into(), cost: 1, preconditions: GoapState::new(), effects: GoapState::from([("has_axe".into(), true.into())]) },
-        GoapAction { id: "chop_wood".into(), cost: 2, preconditions: GoapState::from([("has_axe".into(), true.into())]), effects: GoapState::from([("has_wood".into(), true.into())]) },
-        GoapAction { id: "build_fire".into(), cost: 1, preconditions: GoapState::from([("has_wood".into(), true.into())]), effects: GoapState::from([("warm".into(), true.into())]) },
+        GoapAction::exact("get_axe", 1, GoapState::new(), GoapState::from([("has_axe".into(), true.into())])),
+        GoapAction::exact("chop_wood", 2, GoapState::from([("has_axe".into(), true.into())]), GoapState::from([("has_wood".into(), true.into())])),
+        GoapAction::exact("build_fire", 1, GoapState::from([("has_wood".into(), true.into())]), GoapState::from([("warm".into(), true.into())])),
     ];
     let initial = GoapState::from([("has_axe".into(), false.into()), ("has_wood".into(), false.into()), ("warm".into(), false.into())]);
     let unreachable = GoapState::from([("can_fly".into(), true.into())]);
@@ -222,9 +224,12 @@ struct Problem {
 
 /// Brute-force reference: Dijkstra over every reachable state with the action costs and no heuristic.
 /// `Some(cost)` is the least cost of a state that holds every goal fact; `None` when none is reachable.
+/// The conditions and effects are read from each action's definition, not through `applicable` or `apply`,
+/// so the reference stays independent of the search under test; these problems use the equality mode only.
 fn reference_min_cost(initial: &GoapState, goal: &GoapState, actions: &[GoapAction]) -> Option<i64> {
     let holds_goal = |s: &GoapState| goal.iter().all(|(k, v)| s.get(k) == Some(v));
-    let applicable = |a: &GoapAction, s: &GoapState| a.preconditions.iter().all(|(k, v)| s.get(k) == Some(v));
+    let applicable =
+        |a: &GoapAction, s: &GoapState| a.preconditions.iter().all(|c| matches!(c, Condition::Is(k, v) if s.get(k) == Some(v)));
     let mut best: BTreeMap<GoapState, i64> = BTreeMap::from([(initial.clone(), 0)]);
     let mut open: BTreeSet<(i64, GoapState)> = BTreeSet::from([(0, initial.clone())]);
     while let Some((cost, state)) = open.pop_first() {
@@ -239,8 +244,10 @@ fn reference_min_cost(initial: &GoapState, goal: &GoapState, actions: &[GoapActi
                 continue;
             }
             let mut next = state.clone();
-            for (k, v) in &action.effects {
-                next.insert(k.clone(), v.clone());
+            for e in &action.effects {
+                if let Effect::Set(k, v) = e {
+                    next.insert(k.clone(), v.clone());
+                }
             }
             let next_cost = cost + action.cost;
             if best.get(&next).map_or(true, |b| next_cost < *b) {
@@ -276,7 +283,8 @@ fn bounded_problem(rng: &mut BranchRng) -> Problem {
     let goal: GoapState = order[..n_goal].iter().map(|&k| (facts[k].clone(), flip(rng))).collect();
 
     let n_random = if shaped { 1 + rng.below(3) } else { 2 + rng.below(5) } as usize;
-    let mut actions: Vec<GoapAction> = (0..n_random)
+    // (id, cost, preconditions, effects), the last two as the maps they are drawn as; converted to a GoapAction at the end.
+    let mut actions: Vec<(String, i64, GoapState, GoapState)> = (0..n_random)
         .map(|i| {
             let n_pre = rng.below(3) as usize;
             let preconditions: GoapState = order[..n_pre].iter().map(|&k| (facts[k].clone(), flip(rng))).collect();
@@ -287,7 +295,7 @@ fn bounded_problem(rng: &mut BranchRng) -> Problem {
                     (facts[k].clone(), flip(rng))
                 })
                 .collect();
-            GoapAction { id: format!("act{i}"), cost: rng.below(4) as i64, preconditions, effects }
+            (format!("act{i}"), rng.below(4) as i64, preconditions, effects)
         })
         .collect();
     let cost = |rng: &mut BranchRng| rng.below(4) as i64;
@@ -296,32 +304,26 @@ fn bounded_problem(rng: &mut BranchRng) -> Problem {
         // A fact outside the goal, at the opposite of its initial value, is what the prepared action needs.
         let outside = &facts[order[n_goal]];
         let needed = Value::Bool(initial[outside] == Value::Bool(false));
-        actions.push(GoapAction {
-            id: "setup".into(),
-            cost: cost(rng),
-            preconditions: GoapState::new(),
-            effects: GoapState::from([(outside.clone(), needed.clone())]),
-        });
-        actions.push(GoapAction {
-            id: "prepared".into(),
-            cost: cost(rng),
-            preconditions: GoapState::from([(outside.clone(), needed)]),
-            effects: goal.clone(),
-        });
-        actions.push(GoapAction { id: "direct".into(), cost: cost(rng), preconditions: GoapState::new(), effects: goal.clone() });
+        actions.push(("setup".into(), cost(rng), GoapState::new(), GoapState::from([(outside.clone(), needed.clone())])));
+        actions.push(("prepared".into(), cost(rng), GoapState::from([(outside.clone(), needed)]), goal.clone()));
+        actions.push(("direct".into(), cost(rng), GoapState::new(), goal.clone()));
     } else {
         // One random action takes two or three of the goal facts at their goal values ...
         let wide = rng.below(n_random as u64) as usize;
         let n_hit = if n_goal == 1 { 1 } else { 2 + rng.below((n_goal - 1) as u64) as usize };
         for &k in &order[..n_hit] {
-            actions[wide].effects.insert(facts[k].clone(), goal[&facts[k]].clone());
+            actions[wide].3.insert(facts[k].clone(), goal[&facts[k]].clone());
         }
         // ... and needs one fact outside the goal changed first, when there is one.
         if let Some(&k) = order.get(n_goal) {
             let needed = Value::Bool(initial[&facts[k]] == Value::Bool(false));
-            actions[wide].preconditions.insert(facts[k].clone(), needed);
+            actions[wide].2.insert(facts[k].clone(), needed);
         }
     }
+    let actions = actions
+        .into_iter()
+        .map(|(id, cost, preconditions, effects)| GoapAction::exact(&id, cost, preconditions, effects))
+        .collect();
     Problem { initial, goal, actions }
 }
 
@@ -357,9 +359,9 @@ fn or01_t3_goap_minimum_cost_against_reference_search() {
         ]),
         goal: goal.clone(),
         actions: vec![
-            GoapAction { id: "setup".into(), cost: 1, preconditions: GoapState::new(), effects: GoapState::from([("ready".into(), true.into())]) },
-            GoapAction { id: "triple".into(), cost: 1, preconditions: GoapState::from([("ready".into(), true.into())]), effects: goal.clone() },
-            GoapAction { id: "direct".into(), cost: 3, preconditions: GoapState::new(), effects: goal.clone() },
+            GoapAction::exact("setup", 1, GoapState::new(), GoapState::from([("ready".into(), true.into())])),
+            GoapAction::exact("triple", 1, GoapState::from([("ready".into(), true.into())]), goal.clone()),
+            GoapAction::exact("direct", 3, GoapState::new(), goal.clone()),
         ],
     };
 
