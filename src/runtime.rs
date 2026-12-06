@@ -43,6 +43,64 @@ impl Clone for RegisteredProvider {
     }
 }
 
+/// What makes a scheduled job due or triggers reevaluation (spec 11.2, OR-02.T3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JobTrigger {
+    /// Periodically due every `every_ticks` ticks (must be >= 1).
+    Interval { every_ticks: Tick },
+    /// Must start at or before `tick`, otherwise expired.
+    Deadline { tick: Tick },
+    /// Reevaluates when a confirmed outcome delivered via `deliver_outcome` differs from `predicted`.
+    UnexpectedOutcome { predicted: Value },
+    /// Becomes due immediately when an event with matching `event_type` is notified.
+    Event { event_type: String },
+}
+
+/// A queued decision job with its priority, schedule ticks, and triggers (spec 11.2, 12).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScheduledJob {
+    pub provider_id: String,
+    pub context: DecisionContext,
+    pub priority: i64,
+    pub due_tick: Tick,
+    pub enqueued_tick: Tick,
+    pub triggers: Vec<JobTrigger>,
+}
+
+impl ScheduledJob {
+    pub fn new(provider_id: &str, context: DecisionContext, priority: i64, due_tick: Tick, enqueued_tick: Tick) -> Self {
+        ScheduledJob {
+            provider_id: provider_id.into(),
+            context,
+            priority,
+            due_tick,
+            enqueued_tick,
+            triggers: Vec::new(),
+        }
+    }
+
+    pub fn with_trigger(mut self, trigger: JobTrigger) -> Self {
+        self.triggers.push(trigger);
+        self
+    }
+
+    pub fn with_triggers(mut self, triggers: Vec<JobTrigger>) -> Self {
+        self.triggers.extend(triggers);
+        self
+    }
+}
+
+/// Confirmed action outcome delivered through `deliver_outcome`, separate from any proposed/predicted result (spec 10).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmedOutcome {
+    pub outcome_id: String,
+    pub provider_id: String,
+    pub subject_id: Option<String>,
+    pub job_id: Option<String>,
+    pub outcome: Value,
+    pub tick: Tick,
+}
+
 #[derive(Clone, Debug)]
 struct JobRecord {
     provider_id: String,
@@ -52,9 +110,11 @@ struct JobRecord {
     work_used: BTreeMap<String, u64>,
     result: Option<DecisionResult>,
     cancelled: bool,
+    priority: i64,
+    triggers: Vec<JobTrigger>,
 }
 
-/// Read-only runtime snapshot for diagnostics and inspection (spec 25, D-34).
+/// Read-only runtime snapshot for diagnostics and inspection (spec 25, 12, D-34).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RuntimeInspector {
     pub provider_count: usize,
@@ -62,23 +122,33 @@ pub struct RuntimeInspector {
     pub pending_jobs: usize,
     pub completed_jobs: usize,
     pub accepted_results: usize,
+    pub queue_depth: usize,
+    pub oldest_job_age: Tick,
     pub failed_providers: Vec<String>,
 }
 
-/// Coordinates providers, leases, jobs, provisional transactions, and checkpoints.
+/// Coordinates providers, leases, jobs, scheduling triggers, provisional transactions, and checkpoints.
 #[derive(Clone)]
 pub struct DecisionRuntime {
     pub seed: u64,
     providers: BTreeMap<String, RegisteredProvider>,
     leases: BTreeMap<(String, String), DecisionLease>,
     jobs: BTreeMap<String, JobRecord>,
+    queue: Vec<ScheduledJob>,
+    live_frontiers: BTreeMap<String, String>,
     /// Deduplication set of accepted result IDs (D-24).
     accepted_result_ids: BTreeSet<String>,
     /// Deduplication set of applied outcome IDs (spec 18).
     applied_outcomes: BTreeSet<String>,
+    /// Confirmed outcomes delivered via `deliver_outcome`, distinct from proposals (spec 10, OR-02.T3).
+    confirmed_outcomes: Vec<ConfirmedOutcome>,
     traces: Vec<DecisionTrace>,
     active_tx: Option<(String, BTreeMap<String, JobRecord>, BTreeSet<String>)>,
     nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
+    current_tick: Tick,
+    aging_rate: i64,
+    last_scheduled_subject: Option<String>,
+    next_auto_seq: u64,
 }
 
 impl DecisionRuntime {
@@ -88,11 +158,18 @@ impl DecisionRuntime {
             providers: BTreeMap::new(),
             leases: BTreeMap::new(),
             jobs: BTreeMap::new(),
+            queue: Vec::new(),
+            live_frontiers: BTreeMap::new(),
             accepted_result_ids: BTreeSet::new(),
             applied_outcomes: BTreeSet::new(),
+            confirmed_outcomes: Vec::new(),
             traces: Vec::new(),
             active_tx: None,
             nexus_receipts: BTreeMap::new(),
+            current_tick: 0,
+            aging_rate: 1,
+            last_scheduled_subject: None,
+            next_auto_seq: 1,
         }
     }
 
@@ -169,6 +246,24 @@ impl DecisionRuntime {
         for jid in to_cancel {
             let _ = self.cancel_job(&jid);
         }
+        // Cancel any obsolete queued jobs for this subject/scope (spec 11.2).
+        let mut kept = Vec::with_capacity(self.queue.len());
+        for q in self.queue.drain(..) {
+            if q.context.subject_id == subject_id && q.context.stage.as_str() == scope {
+                self.traces.push(DecisionTrace {
+                    job_id: q.context.job_id.clone(),
+                    subject_id: q.context.subject_id.clone(),
+                    provider_id: q.provider_id.clone(),
+                    context_hash: q.context.context_hash(),
+                    result_id: String::new(),
+                    status: JobStatus::Cancelled,
+                    reason_code: "REVOKED_EPOCH".into(),
+                });
+            } else {
+                kept.push(q);
+            }
+        }
+        self.queue = kept;
         self.grant_lease(subject_id, scope, new_provider_id)
     }
 
@@ -201,6 +296,8 @@ impl DecisionRuntime {
         }
         // Validate active lease epoch if a lease exists for this subject/stage scope.
         self.validate_epoch(&ctx.subject_id, ctx.stage.as_str(), ctx.decision_epoch)?;
+        // Reject contexts whose frontier revision is no longer live (spec 9).
+        self.validate_context_frontier(&ctx)?;
         let reg = self
             .providers
             .get_mut(provider_id)
@@ -226,6 +323,8 @@ impl DecisionRuntime {
                 work_used: BTreeMap::new(),
                 result: None,
                 cancelled: false,
+                priority: 0,
+                triggers: Vec::new(),
             },
         );
         Ok(())
@@ -250,6 +349,23 @@ impl DecisionRuntime {
             )
         };
         self.validate_epoch(&subject_id, &stage_str, epoch)?;
+        let ctx_clone = self.jobs.get(job_id).unwrap().context.clone();
+        if let Err(e) = self.validate_context_frontier(&ctx_clone) {
+            if let Some(j) = self.jobs.get_mut(job_id) {
+                j.cancelled = true;
+                j.status = JobStatus::Cancelled;
+            }
+            self.traces.push(DecisionTrace {
+                job_id: job_id.into(),
+                subject_id,
+                provider_id,
+                context_hash: ctx_hash,
+                result_id: String::new(),
+                status: JobStatus::Cancelled,
+                reason_code: "STALE_CONTEXT".into(),
+            });
+            return Err(e);
+        }
 
         let reg = self
             .providers
@@ -358,7 +474,325 @@ impl DecisionRuntime {
             .get_mut(provider_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))?;
         reg.provider.on_outcome(outcome_id, outcome)?;
+
+        // Record confirmed outcome separately from any proposed/predicted result (spec 10, OR-02.T3).
+        let job_id_hint = outcome.get("job_id").and_then(Value::as_str).map(str::to_string);
+        let subject_hint = outcome.get("subject_id").and_then(Value::as_str).map(str::to_string);
+        let actual = outcome.get("outcome").unwrap_or(outcome).clone();
+        self.confirmed_outcomes.push(ConfirmedOutcome {
+            outcome_id: outcome_id.into(),
+            provider_id: provider_id.into(),
+            subject_id: subject_hint.clone(),
+            job_id: job_id_hint.clone(),
+            outcome: actual.clone(),
+            tick: self.current_tick,
+        });
+
+        // Check if any job for this provider/subject/job declared an UnexpectedOutcome trigger (spec 11.2, OR-02.T3).
+        let matching_jobs: Vec<(String, DecisionContext, i64, Vec<JobTrigger>)> = self
+            .jobs
+            .values()
+            .filter(|j| j.provider_id == provider_id)
+            .filter(|j| job_id_hint.as_ref().map_or(true, |jid| j.context.job_id == *jid))
+            .filter(|j| subject_hint.as_ref().map_or(true, |sid| j.context.subject_id == *sid))
+            .filter(|j| {
+                j.triggers.iter().any(|t| match t {
+                    JobTrigger::UnexpectedOutcome { predicted } => *predicted != actual,
+                    _ => false,
+                })
+            })
+            .map(|j| (j.provider_id.clone(), j.context.clone(), j.priority, j.triggers.clone()))
+            .collect();
+
+        for (prov_id, orig_ctx, priority, triggers) in matching_jobs {
+            // Cancel any obsolete queued jobs for the same (subject_id, stage).
+            let mut kept = Vec::with_capacity(self.queue.len());
+            for q in self.queue.drain(..) {
+                if q.context.subject_id == orig_ctx.subject_id && q.context.stage == orig_ctx.stage {
+                    self.traces.push(DecisionTrace {
+                        job_id: q.context.job_id.clone(),
+                        subject_id: q.context.subject_id.clone(),
+                        provider_id: q.provider_id.clone(),
+                        context_hash: q.context.context_hash(),
+                        result_id: String::new(),
+                        status: JobStatus::Cancelled,
+                        reason_code: "OBSOLETE_SUPERSEDED".into(),
+                    });
+                } else {
+                    kept.push(q);
+                }
+            }
+            self.queue = kept;
+
+            let seq = self.next_auto_seq;
+            self.next_auto_seq += 1;
+            let mut new_ctx = orig_ctx.clone();
+            new_ctx.job_id = format!("{}:reeval:{seq}", orig_ctx.job_id);
+            new_ctx.logical_tick = self.current_tick;
+            // Use the active lease epoch if one exists for this subject/stage.
+            if let Some(lease) = self.leases.get(&(new_ctx.subject_id.clone(), new_ctx.stage.as_str().to_string())) {
+                if lease.active {
+                    new_ctx.decision_epoch = lease.epoch;
+                }
+            }
+            // Refresh known live frontiers on the reevaluation context.
+            for (scope, rev) in &mut new_ctx.frontier {
+                if let Some(live) = self.live_frontiers.get(scope) {
+                    *rev = live.clone();
+                }
+            }
+            // Pass the confirmed outcome into the reevaluation payload so the provider can adapt its choice.
+            let mut payload_map = match new_ctx.payload {
+                Value::Map(m) => m,
+                other => {
+                    let mut m = BTreeMap::new();
+                    m.insert("previous_payload".into(), other);
+                    m
+                }
+            };
+            payload_map.insert("confirmed_outcome".into(), actual.clone());
+            payload_map.insert("previous_job_id".into(), orig_ctx.job_id.as_str().into());
+            payload_map.insert("outcome_id".into(), outcome_id.into());
+            new_ctx.payload = Value::Map(payload_map);
+
+            self.queue.push(ScheduledJob {
+                provider_id: prov_id,
+                context: new_ctx,
+                priority,
+                due_tick: self.current_tick,
+                enqueued_tick: self.current_tick,
+                triggers,
+            });
+        }
         Ok(true)
+    }
+
+    // ---------------------------------------------------------------- scheduler, triggers, frontiers & fairness (spec 9, 10, 11.2, 12)
+
+    /// Records the live frontier revision for `scope` so stale job contexts are detected as `STALE_CONTEXT`.
+    pub fn set_frontier(&mut self, scope: &str, revision: &str) {
+        self.live_frontiers.insert(scope.into(), revision.into());
+    }
+
+    /// Reads the current frontier from a NEXUS `Provider` and records its revision for `scope`.
+    pub fn sync_frontier(&mut self, scope: &str, provider: &dyn nexus::Provider) -> Result<nexus::Frontier> {
+        let f = provider.get_frontier(scope)?;
+        self.live_frontiers.insert(scope.into(), f.revision.0.clone());
+        Ok(f)
+    }
+
+    /// Validates that every frontier entry in `ctx.frontier` matches the known live frontier (spec 9).
+    pub fn validate_context_frontier(&self, ctx: &DecisionContext) -> Result<()> {
+        for (scope, rev) in &ctx.frontier {
+            if let Some(live) = self.live_frontiers.get(scope) {
+                if live != rev {
+                    return Err(NexusError::new(
+                        ErrorCode::StaleCursor,
+                        format!("STALE_CONTEXT: scope {scope} frontier {rev} is no longer live (current {live})"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Configures the per-tick priority aging rate used by fair scheduling (default 1).
+    pub fn set_aging_rate(&mut self, rate: i64) {
+        self.aging_rate = rate.max(0);
+    }
+
+    /// Returns whether a confirmed outcome has been delivered for `job_id` via `deliver_outcome` (OR-02.T3).
+    pub fn is_outcome_confirmed(&self, job_id: &str) -> bool {
+        self.confirmed_outcomes.iter().any(|o| o.job_id.as_deref() == Some(job_id))
+    }
+
+    /// Returns all confirmed outcomes delivered to this runtime (separate from proposed results).
+    pub fn confirmed_outcomes(&self) -> &[ConfirmedOutcome] {
+        &self.confirmed_outcomes
+    }
+
+    /// Returns the number of jobs currently queued in the scheduler (spec 12).
+    pub fn queue_depth(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Returns the age in ticks of the oldest queued job relative to `current_tick` (spec 12).
+    pub fn oldest_job_age(&self, current_tick: Tick) -> Tick {
+        self.queue
+            .iter()
+            .map(|j| current_tick.saturating_sub(j.enqueued_tick).max(0))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Queues a scheduled job with its priority, due tick, and triggers (spec 11.2).
+    pub fn schedule_job(&mut self, job: ScheduledJob) -> Result<()> {
+        if !self.providers.contains_key(&job.provider_id) {
+            return Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {}", job.provider_id)));
+        }
+        for t in &job.triggers {
+            if let JobTrigger::Interval { every_ticks } = t {
+                if *every_ticks <= 0 {
+                    return Err(NexusError::new(ErrorCode::InvalidSchema, "interval trigger every_ticks must be >= 1"));
+                }
+            }
+        }
+        self.validate_epoch(&job.context.subject_id, job.context.stage.as_str(), job.context.decision_epoch)?;
+        self.queue.push(job);
+        Ok(())
+    }
+
+    /// Notifies the scheduler of an event; queued jobs with a matching `JobTrigger::Event` become due immediately.
+    pub fn notify_event(&mut self, event_type: &str, subject_id: Option<&str>, current_tick: Tick) -> Vec<String> {
+        let mut triggered = Vec::new();
+        for q in &mut self.queue {
+            if subject_id.map_or(true, |s| q.context.subject_id == s)
+                && q.triggers.iter().any(|t| matches!(t, JobTrigger::Event { event_type: et } if et == event_type))
+            {
+                if q.due_tick > current_tick {
+                    q.due_tick = current_tick;
+                }
+                triggered.push(q.context.job_id.clone());
+            }
+        }
+        triggered
+    }
+
+    /// Cancels obsolete, stale-context, or deadline-expired jobs in the queue and runs up to `max_jobs`
+    /// due jobs using fair round-robin scheduling across subjects with priority aging (spec 11.2, 12).
+    pub fn step_scheduler(&mut self, current_tick: Tick, max_jobs: usize, slice: &WorkBudget) -> Result<Vec<DecisionResult>> {
+        self.current_tick = current_tick;
+
+        // 1. Prune expired, revoked-epoch, or stale-context queued jobs before dispatch.
+        let drained = std::mem::take(&mut self.queue);
+        let mut active_queue = Vec::with_capacity(drained.len());
+        for q in drained {
+            let expired = q.triggers.iter().any(|t| matches!(t, JobTrigger::Deadline { tick } if current_tick > *tick));
+            if expired {
+                self.traces.push(DecisionTrace {
+                    job_id: q.context.job_id.clone(),
+                    subject_id: q.context.subject_id.clone(),
+                    provider_id: q.provider_id.clone(),
+                    context_hash: q.context.context_hash(),
+                    result_id: String::new(),
+                    status: JobStatus::Expired,
+                    reason_code: "DEADLINE_EXPIRED".into(),
+                });
+                continue;
+            }
+            if self.validate_epoch(&q.context.subject_id, q.context.stage.as_str(), q.context.decision_epoch).is_err() {
+                self.traces.push(DecisionTrace {
+                    job_id: q.context.job_id.clone(),
+                    subject_id: q.context.subject_id.clone(),
+                    provider_id: q.provider_id.clone(),
+                    context_hash: q.context.context_hash(),
+                    result_id: String::new(),
+                    status: JobStatus::Cancelled,
+                    reason_code: "REVOKED_EPOCH".into(),
+                });
+                continue;
+            }
+            if self.validate_context_frontier(&q.context).is_err() {
+                self.traces.push(DecisionTrace {
+                    job_id: q.context.job_id.clone(),
+                    subject_id: q.context.subject_id.clone(),
+                    provider_id: q.provider_id.clone(),
+                    context_hash: q.context.context_hash(),
+                    result_id: String::new(),
+                    status: JobStatus::Cancelled,
+                    reason_code: "STALE_CONTEXT".into(),
+                });
+                continue;
+            }
+            active_queue.push(q);
+        }
+        self.queue = active_queue;
+
+        // 2. Dispatch up to max_jobs due jobs fairly across subjects with aging.
+        let mut results = Vec::new();
+        for _ in 0..max_jobs {
+            let Some(chosen_idx) = self.select_next_due_index(current_tick) else {
+                break;
+            };
+            let job = self.queue.remove(chosen_idx);
+            self.last_scheduled_subject = Some(job.context.subject_id.clone());
+
+            let job_id = job.context.job_id.clone();
+            let interval = job.triggers.iter().find_map(|t| match t {
+                JobTrigger::Interval { every_ticks } => Some(*every_ticks),
+                _ => None,
+            });
+            let orig_provider = job.provider_id.clone();
+            let orig_ctx = job.context.clone();
+            let orig_priority = job.priority;
+            let orig_triggers = job.triggers.clone();
+
+            self.begin_job(&job.provider_id, job.context)?;
+            if let Some(rec) = self.jobs.get_mut(&job_id) {
+                rec.priority = orig_priority;
+                rec.triggers = orig_triggers.clone();
+            }
+            let res = self.advance_job(&job_id, slice)?;
+            results.push(res);
+
+            if let Some(every_ticks) = interval {
+                let seq = self.next_auto_seq;
+                self.next_auto_seq += 1;
+                let mut next_ctx = orig_ctx;
+                next_ctx.job_id = format!("{job_id}:interval:{seq}");
+                next_ctx.logical_tick = current_tick.saturating_add(every_ticks);
+                self.queue.push(ScheduledJob {
+                    provider_id: orig_provider,
+                    context: next_ctx,
+                    priority: orig_priority,
+                    due_tick: current_tick.saturating_add(every_ticks),
+                    enqueued_tick: current_tick,
+                    triggers: orig_triggers,
+                });
+            }
+        }
+        Ok(results)
+    }
+
+    fn effective_priority(&self, job: &ScheduledJob, current_tick: Tick) -> i64 {
+        let age = current_tick.saturating_sub(job.enqueued_tick).max(0);
+        job.priority.saturating_add(age.saturating_mul(self.aging_rate))
+    }
+
+    fn select_next_due_index(&self, current_tick: Tick) -> Option<usize> {
+        let due: Vec<(usize, i64)> = self
+            .queue
+            .iter()
+            .enumerate()
+            .filter(|(_, j)| j.due_tick <= current_tick)
+            .map(|(i, j)| (i, self.effective_priority(j, current_tick)))
+            .collect();
+        let max_eff = due.iter().map(|(_, eff)| *eff).max()?;
+        let top_subjects: BTreeSet<&str> = due
+            .iter()
+            .filter(|(_, eff)| *eff == max_eff)
+            .map(|(i, _)| self.queue[*i].context.subject_id.as_str())
+            .collect();
+        let chosen_subject = match self.last_scheduled_subject.as_deref() {
+            Some(last) => top_subjects
+                .iter()
+                .copied()
+                .find(|s| *s > last)
+                .or_else(|| top_subjects.iter().copied().next())?,
+            None => *top_subjects.iter().next()?,
+        };
+        due.into_iter()
+            .filter(|(i, eff)| *eff == max_eff && self.queue[*i].context.subject_id == chosen_subject)
+            .map(|(i, _)| i)
+            .min_by(|&a, &b| {
+                let ja = &self.queue[a];
+                let jb = &self.queue[b];
+                ja.due_tick
+                    .cmp(&jb.due_tick)
+                    .then(jb.priority.cmp(&ja.priority))
+                    .then(ja.context.stage.as_str().cmp(jb.context.stage.as_str()))
+                    .then(ja.context.job_id.cmp(&jb.context.job_id))
+            })
     }
 
     // ---------------------------------------------------------------- same-tick provisional transactions (spec 20, D-27, D-28)
@@ -489,6 +923,8 @@ impl DecisionRuntime {
                         work_used: BTreeMap::new(),
                         result: res,
                         cancelled: jv.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
+                        priority: 0,
+                        triggers: Vec::new(),
                     },
                 );
             }
@@ -514,6 +950,8 @@ impl DecisionRuntime {
             pending_jobs: self.jobs.values().filter(|j| !j.status.is_terminal()).count(),
             completed_jobs: self.jobs.values().filter(|j| j.status == JobStatus::Completed).count(),
             accepted_results: self.accepted_result_ids.len(),
+            queue_depth: self.queue_depth(),
+            oldest_job_age: self.oldest_job_age(self.current_tick),
             failed_providers: self
                 .providers
                 .iter()

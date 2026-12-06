@@ -20,4 +20,4 @@ pub use protocol::{
     ProviderDescriptor, ProviderLifecycle, ResultKind, Score, WorkBudget,
 };
 pub use provider::{DecisionProvider, ExternalEndpointProvider, HostCallbackProvider, RecordedProvider};
-pub use runtime::{DecisionLease, DecisionRuntime, DecisionTrace, RuntimeInspector};
+pub use runtime::{ConfirmedOutcome, DecisionLease, DecisionRuntime, DecisionTrace, JobTrigger, RuntimeInspector, ScheduledJob};
