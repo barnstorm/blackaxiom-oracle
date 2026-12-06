@@ -13,7 +13,7 @@ pub mod provider;
 pub mod runtime;
 
 pub use arbiter::{Arbiter, ArbitrationOutcome, ArbitrationPolicy, InterruptionPolicy, ProposalClaim};
-pub use model::{CardGameModel, HypotheticalModel, ModelCapabilities, ModelDescriptor};
+pub use model::{Assumptions, CardGameModel, FactChange, HypotheticalModel, ModelCapabilities, ModelDescriptor, ProviderAction, ProviderModel};
 pub use profile::{DecisionProfile, StageSpec};
 pub use protocol::{
     DecisionContext, DecisionMessage, DecisionResult, DecisionStage, Determinism, JobStatus,

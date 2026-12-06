@@ -2,7 +2,7 @@
 //!
 //! Branch operations (`fork`, `apply`, `sample`) never mutate live state or advance parent RNG streams.
 
-use nexus::{ErrorCode, NexusError, Result, Value};
+use nexus::{json, ErrorCode, Fact, Frontier, NexusError, Observer, Provider, Result, SharedQuery, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -66,6 +66,33 @@ pub trait HypotheticalModel: Clone {
     type Action: Clone + Ord + std::fmt::Debug;
 
     fn describe_model(&self) -> ModelDescriptor;
+
+    /// Constructs a root model handle from an authorized provider view at `frontier` (spec 15, 15.1).
+    fn create_root(
+        _provider: &dyn Provider,
+        _observer: &Observer,
+        _frontier: &Frontier,
+        _assumptions: &Assumptions,
+    ) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        Err(NexusError::new(ErrorCode::Unsupported, "create_root not supported"))
+    }
+
+    /// Alias for `create_root`: builds a hypothetical model from permitted facts through the contract (OR-04).
+    fn from_permitted(
+        provider: &dyn Provider,
+        observer: &Observer,
+        frontier: &Frontier,
+        assumptions: &Assumptions,
+    ) -> Result<Self>
+    where
+        Self: Sized,
+    {
+        Self::create_root(provider, observer, frontier, assumptions)
+    }
+
     fn current_player(&self) -> usize;
     fn enumerate_actions(&self, limit: usize) -> Vec<Self::Action>;
     fn fork(&self, branch_tag: &str) -> Self;
@@ -73,11 +100,29 @@ pub trait HypotheticalModel: Clone {
     fn undo(&mut self) -> Result<()> {
         Err(NexusError::new(ErrorCode::Unsupported, "undo not supported"))
     }
+    /// Hypothetical stochastic outcome drawn from the model's isolated random stream (spec 15, 15.1).
+    fn sample(&mut self) -> Result<Value> {
+        Err(NexusError::new(ErrorCode::Unsupported, "sample not supported"))
+    }
     /// Perspective-scoped observation: hidden state of other players must be concealed (D-10).
     fn observe(&self, player: usize) -> Value;
     /// Evaluation score from `perspective` player's point of view (fixed-point integer).
     fn evaluate(&self, perspective: usize) -> i64;
     fn is_terminal(&self) -> bool;
+    /// Terminal state and permitted result when terminal (spec 15).
+    fn terminal_result(&self) -> Option<Value> {
+        if self.is_terminal() {
+            Some(Value::Int(self.evaluate(self.current_player())))
+        } else {
+            None
+        }
+    }
+    /// Canonical model identity hash for equivalence testing (spec 15).
+    fn hash(&self) -> String {
+        json::hash(&self.observe(self.current_player()))
+    }
+    /// Releases model resources (spec 15).
+    fn release(&mut self) {}
 }
 
 /// Reference lightweight two-player abstract card game with hidden hands and isolated branch RNG (spec 28.3).
@@ -211,5 +256,410 @@ impl HypotheticalModel for CardGameModel {
 
     fn is_terminal(&self) -> bool {
         self.hands[0].is_empty() && self.hands[1].is_empty()
+    }
+
+    fn sample(&mut self) -> Result<Value> {
+        Ok(self.sample_hidden_draw().map_or(Value::Null, Value::Int))
+    }
+
+    fn hash(&self) -> String {
+        let state = Value::map([
+            ("hands0", Value::List(self.hands[0].iter().map(|c| Value::Int(*c)).collect())),
+            ("hands1", Value::List(self.hands[1].iter().map(|c| Value::Int(*c)).collect())),
+            ("scores", Value::List(vec![self.scores[0].into(), self.scores[1].into()])),
+            ("deck", Value::List(self.deck.iter().map(|c| Value::Int(*c)).collect())),
+            ("turn", (self.turn as i64).into()),
+            ("table_card", self.table_card.map_or(Value::Null, Value::Int)),
+        ]);
+        json::hash(&state)
+    }
+
+    fn release(&mut self) {
+        self.hands[0].clear();
+        self.hands[1].clear();
+        self.deck.clear();
+        self.history.clear();
+        self.table_card = None;
+    }
+}
+
+/// How a hypothetical action transforms a fact inside a `ProviderModel` (spec 15, OR-04).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FactChange {
+    /// Assign an exact value.
+    Set(Value),
+    /// Add a signed integer delta (saturating, refusing below `min` and clamping at `max`).
+    Add { delta: i64, min: Option<i64>, max: Option<i64> },
+}
+
+/// Typed hypothetical action evaluated inside a `ProviderModel`. Never mutates the live provider.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ProviderAction {
+    pub id: String,
+    pub subject: String,
+    pub predicate: String,
+    pub change: FactChange,
+}
+
+/// Declared assumptions for constructing a `ProviderModel` from permitted provider facts (spec 15, 15.1, OR-04).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Assumptions {
+    /// Seed for the model's isolated `BranchRng` (never advances any live world RNG).
+    pub seed: u64,
+    /// Model version recorded in `ModelDescriptor` and canonical hash.
+    pub model_version: String,
+    /// Scope passed to `Provider::get_frontier` when checking staleness.
+    pub frontier_scope: String,
+    /// Optional subject filter for `SharedQuery::Facts`.
+    pub subject_filter: Option<String>,
+    /// Optional predicate filter for `SharedQuery::Facts`.
+    pub predicate_filter: Option<String>,
+    /// Candidate value pools for unknown/absent facts: `(subject, predicate) -> Vec<Value>`.
+    pub unknown_pools: BTreeMap<(String, String), Vec<Value>>,
+    /// Permitted hypothetical actions that can be enumerated and applied in the model.
+    pub actions: Vec<ProviderAction>,
+    /// Optional objective fact `(subject, predicate)` evaluated as fixed-point integer score.
+    pub objective_fact: Option<(String, String)>,
+    /// Optional step horizon after which the model is terminal.
+    pub max_steps: Option<u64>,
+}
+
+impl Assumptions {
+    pub fn new(seed: u64) -> Self {
+        Assumptions {
+            seed,
+            model_version: "1.0.0".into(),
+            frontier_scope: "world".into(),
+            subject_filter: None,
+            predicate_filter: None,
+            unknown_pools: BTreeMap::new(),
+            actions: Vec::new(),
+            objective_fact: None,
+            max_steps: None,
+        }
+    }
+
+    pub fn with_version(mut self, version: &str) -> Self {
+        self.model_version = version.into();
+        self
+    }
+
+    pub fn with_scope(mut self, scope: &str) -> Self {
+        self.frontier_scope = scope.into();
+        self
+    }
+
+    pub fn with_unknown_pool(mut self, subject: &str, predicate: &str, pool: Vec<Value>) -> Self {
+        self.unknown_pools.insert((subject.into(), predicate.into()), pool);
+        self
+    }
+
+    pub fn with_action(mut self, action: ProviderAction) -> Self {
+        self.actions.push(action);
+        self
+    }
+
+    pub fn with_objective(mut self, subject: &str, predicate: &str) -> Self {
+        self.objective_fact = Some((subject.into(), predicate.into()));
+        self
+    }
+
+    pub fn with_max_steps(mut self, max_steps: u64) -> Self {
+        self.max_steps = Some(max_steps);
+        self
+    }
+}
+
+/// Hypothetical model built exclusively from permitted facts read through the NEXUS `Provider` contract
+/// at a specific `Frontier` for a specific `Observer` (spec 15, 15.1, OR-04).
+///
+/// Links NEXUS only (never links any world engine). Restricted facts are absent; declared unknowns are
+/// sampled from `Assumptions::unknown_pools` using the model's isolated `BranchRng`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderModel {
+    version: String,
+    source_frontier: Frontier,
+    frontier_scope: String,
+    observer_id: String,
+    facts: BTreeMap<(String, String), Value>,
+    sampled_unknowns: BTreeMap<(String, String), Value>,
+    unknown_pools: BTreeMap<(String, String), Vec<Value>>,
+    actions: Vec<ProviderAction>,
+    objective_fact: Option<(String, String)>,
+    max_steps: Option<u64>,
+    steps: u64,
+    pub rng: BranchRng,
+    history: Vec<(BTreeMap<(String, String), Value>, u64)>,
+    released: bool,
+}
+
+impl ProviderModel {
+    /// Builds a hypothetical model from permitted facts via `SharedQuery::Facts` at `frontier` for `observer` (OR-04).
+    pub fn from_permitted(
+        provider: &dyn Provider,
+        observer: &Observer,
+        frontier: &Frontier,
+        assumptions: &Assumptions,
+    ) -> Result<Self> {
+        let query = SharedQuery::Facts {
+            subject: assumptions.subject_filter.clone(),
+            predicate: assumptions.predicate_filter.clone(),
+        };
+        let page = provider.query_at(Some(frontier), &query.to_value(), observer)?;
+        let mut facts = BTreeMap::new();
+        for item in &page.items {
+            let fact = Fact::from_value(item)?;
+            facts.insert((fact.subject, fact.predicate), fact.value);
+        }
+
+        let mut rng = BranchRng::seeded(assumptions.seed, "provider_root");
+        let mut sampled_unknowns = BTreeMap::new();
+        for (key, pool) in &assumptions.unknown_pools {
+            let is_unknown = match facts.get(key) {
+                None | Some(Value::Unknown) => true,
+                Some(_) => false,
+            };
+            if is_unknown && !pool.is_empty() {
+                let idx = rng.below(pool.len() as u64) as usize;
+                sampled_unknowns.insert(key.clone(), pool[idx].clone());
+            }
+        }
+
+        let mut actions = assumptions.actions.clone();
+        actions.sort();
+
+        Ok(ProviderModel {
+            version: assumptions.model_version.clone(),
+            source_frontier: page.frontier,
+            frontier_scope: assumptions.frontier_scope.clone(),
+            observer_id: observer.id.clone(),
+            facts,
+            sampled_unknowns,
+            unknown_pools: assumptions.unknown_pools.clone(),
+            actions,
+            objective_fact: assumptions.objective_fact.clone(),
+            max_steps: assumptions.max_steps,
+            steps: 0,
+            rng,
+            history: Vec::new(),
+            released: false,
+        })
+    }
+
+    /// Creates a root model from an authorized provider context (spec 15).
+    pub fn create_root(
+        provider: &dyn Provider,
+        observer: &Observer,
+        frontier: &Frontier,
+        assumptions: &Assumptions,
+    ) -> Result<Self> {
+        Self::from_permitted(provider, observer, frontier, assumptions)
+    }
+
+    /// Returns the source frontier from which this model was constructed.
+    pub fn source_frontier(&self) -> &Frontier {
+        &self.source_frontier
+    }
+
+    /// Returns the model version recorded in its descriptor and canonical hash.
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    /// Returns `true` if the provider's current frontier differs from `self.source_frontier()` (OR-04.T3).
+    pub fn is_stale(&self, provider: &dyn Provider) -> Result<bool> {
+        let current = provider.get_frontier(&self.frontier_scope)?;
+        Ok(current != self.source_frontier)
+    }
+
+    /// Reads an observed permitted fact (strictly `None` for restricted or absent facts).
+    pub fn fact(&self, subject: &str, predicate: &str) -> Option<&Value> {
+        self.facts.get(&(subject.into(), predicate.into()))
+    }
+
+    /// Reads a hypothetically sampled unknown drawn from `Assumptions::unknown_pools` (spec 15.1).
+    pub fn sampled_unknown(&self, subject: &str, predicate: &str) -> Option<&Value> {
+        self.sampled_unknowns.get(&(subject.into(), predicate.into()))
+    }
+
+    /// Returns the observed permitted fact if known, otherwise the hypothetically sampled unknown.
+    pub fn effective_value(&self, subject: &str, predicate: &str) -> Option<&Value> {
+        match self.fact(subject, predicate) {
+            Some(Value::Unknown) | None => self.sampled_unknown(subject, predicate),
+            Some(v) => Some(v),
+        }
+    }
+
+    pub fn is_released(&self) -> bool {
+        self.released
+    }
+}
+
+impl HypotheticalModel for ProviderModel {
+    type Action = ProviderAction;
+
+    fn describe_model(&self) -> ModelDescriptor {
+        ModelDescriptor {
+            id: "oracle:provider_model".into(),
+            version: self.version.clone(),
+            capabilities: ModelCapabilities {
+                branchable: true,
+                reversible: true,
+                stochastic: !self.unknown_pools.is_empty(),
+                hidden_information: true,
+            },
+        }
+    }
+
+    fn create_root(
+        provider: &dyn Provider,
+        observer: &Observer,
+        frontier: &Frontier,
+        assumptions: &Assumptions,
+    ) -> Result<Self> {
+        ProviderModel::from_permitted(provider, observer, frontier, assumptions)
+    }
+
+    fn current_player(&self) -> usize {
+        0
+    }
+
+    fn enumerate_actions(&self, limit: usize) -> Vec<ProviderAction> {
+        if self.released || self.is_terminal() {
+            return Vec::new();
+        }
+        self.actions.iter().take(limit).cloned().collect()
+    }
+
+    fn fork(&self, branch_tag: &str) -> Self {
+        let mut child = self.clone();
+        child.rng = BranchRng::seeded(self.rng.state ^ self.rng.draws, branch_tag);
+        child
+    }
+
+    fn apply(&mut self, action: &ProviderAction) -> Result<()> {
+        if self.released {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, "hypothetical model has been released"));
+        }
+        let key = (action.subject.clone(), action.predicate.clone());
+        let next_val = match &action.change {
+            FactChange::Set(v) => v.clone(),
+            FactChange::Add { delta, min, max } => {
+                let cur = match self.facts.get(&key) {
+                    None => 0i64,
+                    Some(Value::Int(i)) => *i,
+                    Some(other) => {
+                        return Err(NexusError::new(
+                            ErrorCode::InvalidSchema,
+                            format!("action {} expects integer fact {}.{}, found {other:?}", action.id, action.subject, action.predicate),
+                        ));
+                    }
+                };
+                let mut next = cur.saturating_add(*delta);
+                if let Some(lo) = min {
+                    if next < *lo {
+                        return Err(NexusError::new(
+                            ErrorCode::PreconditionFailed,
+                            format!("action {} would reduce {}.{} to {next} below minimum {lo}", action.id, action.subject, action.predicate),
+                        ));
+                    }
+                }
+                if let Some(hi) = max {
+                    if next > *hi {
+                        next = *hi;
+                    }
+                }
+                Value::Int(next)
+            }
+        };
+        self.history.push((self.facts.clone(), self.steps));
+        self.facts.insert(key, next_val);
+        self.steps += 1;
+        Ok(())
+    }
+
+    fn undo(&mut self) -> Result<()> {
+        let (prev_facts, prev_steps) = self
+            .history
+            .pop()
+            .ok_or_else(|| NexusError::new(ErrorCode::InvalidTransition, "nothing to undo"))?;
+        self.facts = prev_facts;
+        self.steps = prev_steps;
+        Ok(())
+    }
+
+    fn sample(&mut self) -> Result<Value> {
+        if self.released {
+            return Err(NexusError::new(ErrorCode::InvalidTransition, "hypothetical model has been released"));
+        }
+        let mut drawn = BTreeMap::new();
+        for (key, pool) in &self.unknown_pools {
+            let is_unknown = match self.facts.get(key) {
+                None | Some(Value::Unknown) => true,
+                Some(_) => false,
+            };
+            if is_unknown && !pool.is_empty() {
+                let idx = self.rng.below(pool.len() as u64) as usize;
+                let val = pool[idx].clone();
+                self.sampled_unknowns.insert(key.clone(), val.clone());
+                drawn.insert(format!("{}.{}", key.0, key.1), val);
+            }
+        }
+        Ok(Value::map([("hypothetical", true.into()), ("sampled", Value::Map(drawn))]))
+    }
+
+    fn observe(&self, _player: usize) -> Value {
+        let facts_map: BTreeMap<String, Value> = self
+            .facts
+            .iter()
+            .map(|((s, p), v)| (format!("{s}.{p}"), v.clone()))
+            .collect();
+        let unknowns_map: BTreeMap<String, Value> = self
+            .sampled_unknowns
+            .iter()
+            .map(|((s, p), v)| (format!("{s}.{p}"), v.clone()))
+            .collect();
+        Value::map([
+            ("version", self.version.as_str().into()),
+            ("observer", self.observer_id.as_str().into()),
+            (
+                "source_frontier",
+                Value::map([
+                    ("revision", self.source_frontier.revision.0.as_str().into()),
+                    ("cursor", (self.source_frontier.cursor as i64).into()),
+                    ("tick", self.source_frontier.tick.into()),
+                ]),
+            ),
+            ("facts", Value::Map(facts_map)),
+            ("hypothetical_unknowns", Value::Map(unknowns_map)),
+            ("steps", (self.steps as i64).into()),
+            ("released", self.released.into()),
+        ])
+    }
+
+    fn evaluate(&self, _perspective: usize) -> i64 {
+        if let Some((s, p)) = &self.objective_fact {
+            return self.effective_value(s, p).and_then(Value::as_int).unwrap_or(0).saturating_mul(1000);
+        }
+        self.facts
+            .values()
+            .filter_map(Value::as_int)
+            .fold(0i64, |acc, v| acc.saturating_add(v))
+            .saturating_mul(1000)
+    }
+
+    fn is_terminal(&self) -> bool {
+        self.released || self.max_steps.map_or(false, |m| self.steps >= m)
+    }
+
+    fn hash(&self) -> String {
+        json::hash(&self.observe(0))
+    }
+
+    fn release(&mut self) {
+        self.facts.clear();
+        self.sampled_unknowns.clear();
+        self.history.clear();
+        self.released = true;
     }
 }
