@@ -344,7 +344,6 @@ fn compare(problem: &Problem, label: &str, disagreements: &mut Vec<String>) {
 /// seeded bounded problems and on a hand-written case, against a brute-force reference search: the same
 /// cost, or the same disposition when no plan exists.
 #[test]
-#[ignore = "D4 (a): the library is frozen; OR-01.T3; the owner rules (tw 590)"]
 fn or01_t3_goap_minimum_cost_against_reference_search() {
     // The hand-written case: goal {a, b, c}; setup (1) makes ready; triple (1, needs ready) gives a, b, c;
     // direct (3) gives a, b, c. The minimum is [setup, triple] at 2.

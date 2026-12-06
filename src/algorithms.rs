@@ -252,9 +252,12 @@ impl GoapSearch {
     }
 }
 
-fn heuristic(state: &GoapState, goal: &GoapState) -> i64 {
-    // Admissible unit heuristic: count of unsatisfied goal facts (valid when min action cost >= 1; 0 otherwise).
-    goal.iter().filter(|(k, v)| state.get(*k) != Some(*v)).count() as i64
+/// The admissible heuristic (spec 16.1: "bounded search with an admissible heuristic when optimality is
+/// requested"): zero, so the search is uniform-cost by action cost and the first goal state popped is a
+/// minimum-cost one, with zero-cost actions and with actions that take several goal facts at once. A count
+/// of unsatisfied goal facts is not admissible in either case (OR-01.T3).
+fn heuristic(_state: &GoapState, _goal: &GoapState) -> i64 {
+    0
 }
 
 /// Direct one-shot GOAP planning helper (D-03).
