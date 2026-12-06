@@ -5,10 +5,10 @@
 use nexus::{json, Value};
 use oracle::algorithms::*;
 use oracle::arbiter::{Arbiter, ArbitrationOutcome, ArbitrationPolicy, ProposalClaim};
-use oracle::model::{CardGameModel, HypotheticalModel};
+use oracle::model::{BranchRng, CardGameModel, HypotheticalModel};
 use oracle::protocol::*;
 use oracle::provider::DecisionProvider;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// OR-02.T1 (spec 16.1: "MCTS shall define selection, expansion, simulation, and backup policies").
 /// A decision fixture evaluates two actions with different outcome distributions. Player 0 plays one card
@@ -207,4 +207,174 @@ fn an_infeasible_result_is_distinct_from_a_budget_exhausted_one() {
     assert_ne!(halted.status, proof.status);
     assert_ne!(halted.kind, proof.kind);
     assert_ne!(halted.reason_code, proof.reason_code);
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// OR-01.T3: GOAP minimum cost (spec 16.1)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// One planning problem for the reference comparison.
+struct Problem {
+    initial: GoapState,
+    goal: GoapState,
+    actions: Vec<GoapAction>,
+}
+
+/// Brute-force reference: Dijkstra over every reachable state with the action costs and no heuristic.
+/// `Some(cost)` is the least cost of a state that holds every goal fact; `None` when none is reachable.
+fn reference_min_cost(initial: &GoapState, goal: &GoapState, actions: &[GoapAction]) -> Option<i64> {
+    let holds_goal = |s: &GoapState| goal.iter().all(|(k, v)| s.get(k) == Some(v));
+    let applicable = |a: &GoapAction, s: &GoapState| a.preconditions.iter().all(|(k, v)| s.get(k) == Some(v));
+    let mut best: BTreeMap<GoapState, i64> = BTreeMap::from([(initial.clone(), 0)]);
+    let mut open: BTreeSet<(i64, GoapState)> = BTreeSet::from([(0, initial.clone())]);
+    while let Some((cost, state)) = open.pop_first() {
+        if best.get(&state) != Some(&cost) {
+            continue; // a shorter path to this state was recorded after this entry
+        }
+        if holds_goal(&state) {
+            return Some(cost);
+        }
+        for action in actions {
+            if !applicable(action, &state) {
+                continue;
+            }
+            let mut next = state.clone();
+            for (k, v) in &action.effects {
+                next.insert(k.clone(), v.clone());
+            }
+            let next_cost = cost + action.cost;
+            if best.get(&next).map_or(true, |b| next_cost < *b) {
+                best.insert(next.clone(), next_cost);
+                open.insert((next_cost, next));
+            }
+        }
+    }
+    None
+}
+
+/// A bounded problem: 3 to 6 boolean facts, at most 6 actions with costs 0 to 3, and a goal of 1 to 3
+/// facts. Two families, drawn per seed. The random one: 2 to 6 actions with 0 to 2 preconditions and 1 to 3
+/// effects, one of which takes two or three goal facts at their goal values (one, when the goal has one
+/// fact) and needs one fact outside the goal changed first. The shaped one is the hand-written case at
+/// random costs: 4 to 6 facts, 1 to 3 random actions, a setup action that changes one fact outside the
+/// goal, a prepared action that needs that fact and takes every goal fact at its goal value, and a direct
+/// competitor that takes every goal fact at once with no preconditions. There a count of unsatisfied goal
+/// facts overestimates the remaining cost, so whether the search finds the cheaper two-step route is a
+/// matter of the three costs.
+fn bounded_problem(rng: &mut BranchRng) -> Problem {
+    let shaped = rng.below(2) == 1;
+    let n_facts = if shaped { 4 + rng.below(3) } else { 3 + rng.below(4) } as usize;
+    let facts: Vec<String> = (0..n_facts).map(|i| format!("f{i}")).collect();
+    let flip = |rng: &mut BranchRng| Value::Bool(rng.below(2) == 1);
+    let initial: GoapState = facts.iter().map(|f| (f.clone(), flip(rng))).collect();
+    // A shuffled order of the facts, to pick distinct ones.
+    let mut order: Vec<usize> = (0..n_facts).collect();
+    for i in (1..order.len()).rev() {
+        order.swap(i, rng.below((i + 1) as u64) as usize);
+    }
+    let n_goal = 1 + rng.below(3) as usize;
+    let goal: GoapState = order[..n_goal].iter().map(|&k| (facts[k].clone(), flip(rng))).collect();
+
+    let n_random = if shaped { 1 + rng.below(3) } else { 2 + rng.below(5) } as usize;
+    let mut actions: Vec<GoapAction> = (0..n_random)
+        .map(|i| {
+            let n_pre = rng.below(3) as usize;
+            let preconditions: GoapState = order[..n_pre].iter().map(|&k| (facts[k].clone(), flip(rng))).collect();
+            let n_eff = 1 + rng.below(3) as usize;
+            let effects: GoapState = (0..n_eff)
+                .map(|e| {
+                    let k = order[(n_pre + e) % n_facts];
+                    (facts[k].clone(), flip(rng))
+                })
+                .collect();
+            GoapAction { id: format!("act{i}"), cost: rng.below(4) as i64, preconditions, effects }
+        })
+        .collect();
+    let cost = |rng: &mut BranchRng| rng.below(4) as i64;
+
+    if shaped {
+        // A fact outside the goal, at the opposite of its initial value, is what the prepared action needs.
+        let outside = &facts[order[n_goal]];
+        let needed = Value::Bool(initial[outside] == Value::Bool(false));
+        actions.push(GoapAction {
+            id: "setup".into(),
+            cost: cost(rng),
+            preconditions: GoapState::new(),
+            effects: GoapState::from([(outside.clone(), needed.clone())]),
+        });
+        actions.push(GoapAction {
+            id: "prepared".into(),
+            cost: cost(rng),
+            preconditions: GoapState::from([(outside.clone(), needed)]),
+            effects: goal.clone(),
+        });
+        actions.push(GoapAction { id: "direct".into(), cost: cost(rng), preconditions: GoapState::new(), effects: goal.clone() });
+    } else {
+        // One random action takes two or three of the goal facts at their goal values ...
+        let wide = rng.below(n_random as u64) as usize;
+        let n_hit = if n_goal == 1 { 1 } else { 2 + rng.below((n_goal - 1) as u64) as usize };
+        for &k in &order[..n_hit] {
+            actions[wide].effects.insert(facts[k].clone(), goal[&facts[k]].clone());
+        }
+        // ... and needs one fact outside the goal changed first, when there is one.
+        if let Some(&k) = order.get(n_goal) {
+            let needed = Value::Bool(initial[&facts[k]] == Value::Bool(false));
+            actions[wide].preconditions.insert(facts[k].clone(), needed);
+        }
+    }
+    Problem { initial, goal, actions }
+}
+
+/// One problem against the reference: same cost when a plan exists, same disposition when none does.
+fn compare(problem: &Problem, label: &str, disagreements: &mut Vec<String>) {
+    let reference = reference_min_cost(&problem.initial, &problem.goal, &problem.actions);
+    let got = plan_goap(problem.initial.clone(), problem.goal.clone(), problem.actions.clone(), 10_000).unwrap();
+    let agrees = match (&reference, &got) {
+        (Some(cost), GoapOutcome::Solved { cost: found, .. }) => cost == found,
+        (None, GoapOutcome::ProvenInfeasible { .. }) => true,
+        _ => false,
+    };
+    if !agrees {
+        disagreements.push(format!("{label}: reference {reference:?}, plan_goap {got:?}"));
+    }
+}
+
+/// OR-01.T3, second sentence (spec 16.1: "GOAP shall support nonnegative action costs and bounded search
+/// with an admissible heuristic when optimality is requested"). `plan_goap` finds a minimum-cost plan on
+/// seeded bounded problems and on a hand-written case, against a brute-force reference search: the same
+/// cost, or the same disposition when no plan exists.
+#[test]
+#[ignore = "D4 (a): the library is frozen; OR-01.T3; the owner rules (tw 590)"]
+fn or01_t3_goap_minimum_cost_against_reference_search() {
+    // The hand-written case: goal {a, b, c}; setup (1) makes ready; triple (1, needs ready) gives a, b, c;
+    // direct (3) gives a, b, c. The minimum is [setup, triple] at 2.
+    let goal = GoapState::from([("a".into(), true.into()), ("b".into(), true.into()), ("c".into(), true.into())]);
+    let hand_written = Problem {
+        initial: GoapState::from([
+            ("a".into(), false.into()),
+            ("b".into(), false.into()),
+            ("c".into(), false.into()),
+            ("ready".into(), false.into()),
+        ]),
+        goal: goal.clone(),
+        actions: vec![
+            GoapAction { id: "setup".into(), cost: 1, preconditions: GoapState::new(), effects: GoapState::from([("ready".into(), true.into())]) },
+            GoapAction { id: "triple".into(), cost: 1, preconditions: GoapState::from([("ready".into(), true.into())]), effects: goal.clone() },
+            GoapAction { id: "direct".into(), cost: 3, preconditions: GoapState::new(), effects: goal.clone() },
+        ],
+    };
+
+    let mut disagreements = Vec::new();
+    compare(&hand_written, "the hand-written case", &mut disagreements);
+    for seed in 0..1000u64 {
+        let problem = bounded_problem(&mut BranchRng::seeded(seed, "or01_t3"));
+        compare(&problem, &format!("seed {seed}"), &mut disagreements);
+    }
+    assert!(
+        disagreements.is_empty(),
+        "{} problem(s) disagree with the reference search (first {} shown):\n{}",
+        disagreements.len(),
+        disagreements.len().min(12),
+        disagreements.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+    );
 }
