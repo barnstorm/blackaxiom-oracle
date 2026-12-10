@@ -271,3 +271,89 @@ fn evaluation_sampling_and_disposal_leave_the_world_its_state_event_log_and_rand
     assert_eq!(world.draws.get(), 0);
     assert_eq!(world.queries.get(), queries_after_build, "evaluation and disposal read nothing from the world");
 }
+
+/// OR-04.T2: "Hidden authoritative facts do not enter the model unless the observer is authorized to receive them.
+/// Unknown facts use explicit assumptions or sampling." (spec 15.1: "Construct the root from the decision subject's
+/// authorized observations and beliefs. Do not clone the unrestricted live world and give the decision provider
+/// access to hidden fields"; "A sampled hidden state shall be identified as hypothetical"). The world holds
+/// `vault.gold` = 999 under the policy `secret:vault`.
+/// - An observer holding only `public` does not receive it: the fact is absent, it has no effective value, and 999
+///   appears nowhere in the model's view. Its value there is only what an assumption says: with a declared pool it
+///   is a sample, and an Add to it starts from that sample; with none, an Add to it is refused with
+///   `UNKNOWN_REFERENCE`, naming the fact, and the model is unchanged.
+/// - An observer that also holds `secret:vault` receives 999 (the positive control), and an Add starts from it.
+/// - An Add to a fact neither observed nor covered by an assumption is refused the same way, and so is one to a fact
+///   observed as `Unknown` with no pool; a Set needs no prior value and applies.
+/// - An objective that is neither observed nor covered by an assumption is refused when the model is built.
+#[test]
+fn a_hidden_fact_enters_the_model_only_for_an_authorized_observer_and_unknowns_only_through_assumptions() {
+    let mut world = sample_world();
+    world.facts.push(common::VisibleFact {
+        fact: nexus::Fact::new("market", "rumour", Value::Unknown, 10, "r1", "mock:world"),
+        policy: "public".into(),
+    });
+    let frontier = world.get_frontier("world").unwrap();
+    let add = |id: &str, subject: &str, predicate: &str, delta: i64| ProviderAction {
+        id: id.into(),
+        subject: subject.into(),
+        predicate: predicate.into(),
+        change: FactChange::Add { delta, min: None, max: None },
+    };
+    let mentions_999 = |v: &Value| format!("{v:?}").contains("999");
+
+    // Unauthorized, no assumption about the vault.
+    let public = Observer::scoped("agent.1", &["public"]);
+    let mut blind = ProviderModel::from_permitted(&world, &public, &frontier, &Assumptions::new(1)).unwrap();
+    assert_eq!(blind.fact("vault", "gold"), None);
+    assert_eq!(blind.effective_value("vault", "gold"), None);
+    assert!(!mentions_999(&blind.observe(0)), "the hidden value is nowhere in the model: {:?}", blind.observe(0));
+    let hash = blind.hash();
+    let err = blind.apply(&add("rob", "vault", "gold", 1)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnknownReference, "{err}");
+    assert!(err.message.contains("vault.gold"), "the refusal names the fact: {err}");
+    assert_eq!(blind.hash(), hash, "a refused action leaves the model as it was");
+
+    // Neither observed nor declared; observed as Unknown without a pool; a Set needs no prior value.
+    for (subject, predicate) in [("market", "silver"), ("market", "rumour")] {
+        let err = blind.apply(&add("guess", subject, predicate, 1)).unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnknownReference, "{subject}.{predicate}: {err}");
+        assert!(err.message.contains(&format!("{subject}.{predicate}")), "{err}");
+        assert_eq!(blind.hash(), hash);
+    }
+    let set = ProviderAction { id: "post".into(), subject: "market".into(), predicate: "silver".into(), change: FactChange::Set(Value::Int(4)) };
+    blind.apply(&set).unwrap();
+    assert_eq!(blind.fact("market", "silver"), Some(&Value::Int(4)));
+    blind.apply(&add("more", "market", "silver", 2)).unwrap();
+    assert_eq!(blind.fact("market", "silver"), Some(&Value::Int(6)));
+
+    // Unauthorized, with an assumption: the value is a sample, and the Add starts from it.
+    let assumed = Assumptions::new(2).with_unknown_pool("vault", "gold", vec![Value::Int(10)]).with_unknown_pool("market", "rumour", vec![Value::Int(3)]);
+    let mut guessing = ProviderModel::from_permitted(&world, &public, &frontier, &assumed).unwrap();
+    assert_eq!(guessing.fact("vault", "gold"), None, "a sample is not an observation");
+    assert_eq!(guessing.effective_value("vault", "gold"), Some(&Value::Int(10)));
+    guessing.apply(&add("rob", "vault", "gold", 5)).unwrap();
+    assert_eq!(guessing.effective_value("vault", "gold"), Some(&Value::Int(15)), "the Add starts from the sample, not from zero");
+    guessing.apply(&add("spread", "market", "rumour", 1)).unwrap();
+    assert_eq!(guessing.effective_value("market", "rumour"), Some(&Value::Int(4)));
+    assert!(!mentions_999(&guessing.observe(0)));
+    guessing.undo().unwrap();
+    guessing.undo().unwrap();
+    assert_eq!(guessing.effective_value("vault", "gold"), Some(&Value::Int(10)), "undo returns to the sample");
+
+    // Authorized: the observer receives the hidden fact, and the Add starts from it.
+    let keyholder = Observer::scoped("agent.2", &["public", "secret:vault"]);
+    let mut seeing = ProviderModel::from_permitted(&world, &keyholder, &frontier, &Assumptions::new(1)).unwrap();
+    assert_eq!(seeing.fact("vault", "gold"), Some(&Value::Int(999)));
+    seeing.apply(&add("rob", "vault", "gold", 1)).unwrap();
+    assert_eq!(seeing.fact("vault", "gold"), Some(&Value::Int(1000)));
+
+    // An objective nothing observes and no assumption covers is refused at the build.
+    let err = ProviderModel::from_permitted(&world, &public, &frontier, &Assumptions::new(1).with_objective("vault", "gold")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnknownReference, "{err}");
+    assert!(err.message.contains("vault.gold"), "{err}");
+    let model = ProviderModel::from_permitted(&world, &keyholder, &frontier, &Assumptions::new(1).with_objective("vault", "gold")).unwrap();
+    assert_eq!(model.evaluate(0), 999_000);
+    let model = ProviderModel::from_permitted(&world, &public, &frontier, &assumed.clone().with_objective("vault", "gold")).unwrap();
+    assert_eq!(model.evaluate(0), 10_000, "the objective is the sample");
+    assert_eq!(world.draws.get(), 0);
+}

@@ -288,7 +288,9 @@ impl HypotheticalModel for CardGameModel {
 pub enum FactChange {
     /// Assign an exact value.
     Set(Value),
-    /// Add a signed integer delta (saturating, refusing below `min` and clamping at `max`).
+    /// Add a signed integer delta (saturating, refusing below `min` and clamping at `max`), starting from the
+    /// fact's observed value or, for an unknown, its sample (`effective_value`). An Add to a fact that is neither
+    /// observed nor covered by an assumption is refused with `UnknownReference`: no implicit zero (OR-04.T2).
     Add { delta: i64, min: Option<i64>, max: Option<i64> },
 }
 
@@ -425,6 +427,18 @@ impl ProviderModel {
             }
         }
 
+        // The objective is evaluated from an observed value or an assumption, never from an implicit zero (OR-04.T2).
+        if let Some((s, p)) = &assumptions.objective_fact {
+            let key = (s.clone(), p.clone());
+            let observed = matches!(facts.get(&key), Some(v) if *v != Value::Unknown);
+            if !observed && !sampled_unknowns.contains_key(&key) {
+                return Err(NexusError::new(
+                    ErrorCode::UnknownReference,
+                    format!("the objective {s}.{p} is neither observed by {} nor covered by an assumption", observer.id),
+                ));
+            }
+        }
+
         let mut actions = assumptions.actions.clone();
         actions.sort();
 
@@ -545,8 +559,19 @@ impl HypotheticalModel for ProviderModel {
         let next_val = match &action.change {
             FactChange::Set(v) => v.clone(),
             FactChange::Add { delta, min, max } => {
-                let cur = match self.facts.get(&key) {
-                    None => 0i64,
+                // Spec 15.1, OR-04.T2: "Unknown facts use explicit assumptions or sampling." The Add starts from
+                // the observed value or, for an unknown, from its sample; with neither there is no value to start
+                // from, and no implicit zero is assumed.
+                let cur = match self.effective_value(&action.subject, &action.predicate) {
+                    None | Some(Value::Unknown) => {
+                        return Err(NexusError::new(
+                            ErrorCode::UnknownReference,
+                            format!(
+                                "action {} adds to {}.{}, which is neither observed nor covered by an assumption",
+                                action.id, action.subject, action.predicate
+                            ),
+                        ));
+                    }
                     Some(Value::Int(i)) => *i,
                     Some(other) => {
                         return Err(NexusError::new(
