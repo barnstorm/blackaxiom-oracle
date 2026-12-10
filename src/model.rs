@@ -283,14 +283,39 @@ impl HypotheticalModel for CardGameModel {
     }
 }
 
+/// The one definition of an integer `Add` with declared limits, used by GOAP's `Effect::Add` and by the model's
+/// `FactChange::Add` (rule 2: one operation, one meaning; OR-01, the correction: "Define arithmetic limits").
+/// The sum saturates at the integer type's bounds and never wraps. A declared maximum is a capacity: a sum above it
+/// is held at it. A declared minimum is a floor the Add may not cross: a sum below it is refused with
+/// `PreconditionFailed`. A minimum above the maximum is refused with `InvalidSchema`. On a refusal nothing is
+/// written by the caller: the value stays as it was.
+pub fn add_within_limits(current: i64, delta: i64, min: Option<i64>, max: Option<i64>) -> Result<i64> {
+    if let (Some(lo), Some(hi)) = (min, max) {
+        if lo > hi {
+            return Err(NexusError::new(ErrorCode::InvalidSchema, format!("an Add's minimum {lo} is above its maximum {hi}")));
+        }
+    }
+    let mut next = current.saturating_add(delta);
+    if let Some(lo) = min {
+        if next < lo {
+            return Err(NexusError::new(ErrorCode::PreconditionFailed, format!("{current} {delta:+} = {next} is below the minimum {lo}")));
+        }
+    }
+    if let Some(hi) = max {
+        next = next.min(hi);
+    }
+    Ok(next)
+}
+
 /// How a hypothetical action transforms a fact inside a `ProviderModel` (spec 15, OR-04).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FactChange {
     /// Assign an exact value.
     Set(Value),
-    /// Add a signed integer delta (saturating, refusing below `min` and clamping at `max`), starting from the
-    /// fact's observed value or, for an unknown, its sample (`effective_value`). An Add to a fact that is neither
-    /// observed nor covered by an assumption is refused with `UnknownReference`: no implicit zero (OR-04.T2).
+    /// Add a signed integer delta with `add_within_limits` (the definition GOAP's `Effect::Add` shares: saturating,
+    /// refused below `min`, held at `max`), starting from the fact's observed value or, for an unknown, its sample
+    /// (`effective_value`). An Add to a fact that is neither observed nor covered by an assumption is refused with
+    /// `UnknownReference`: no implicit zero (OR-04.T2), as GOAP refuses one with no declared default.
     Add { delta: i64, min: Option<i64>, max: Option<i64> },
 }
 
@@ -580,20 +605,9 @@ impl HypotheticalModel for ProviderModel {
                         ));
                     }
                 };
-                let mut next = cur.saturating_add(*delta);
-                if let Some(lo) = min {
-                    if next < *lo {
-                        return Err(NexusError::new(
-                            ErrorCode::PreconditionFailed,
-                            format!("action {} would reduce {}.{} to {next} below minimum {lo}", action.id, action.subject, action.predicate),
-                        ));
-                    }
-                }
-                if let Some(hi) = max {
-                    if next > *hi {
-                        next = *hi;
-                    }
-                }
+                let next = add_within_limits(cur, *delta, *min, *max).map_err(|e| {
+                    NexusError::new(e.code, format!("action {} on {}.{}: {}", action.id, action.subject, action.predicate, e.message))
+                })?;
                 Value::Int(next)
             }
         };

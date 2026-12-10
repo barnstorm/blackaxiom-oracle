@@ -1,7 +1,7 @@
 //! Independently consumable generic decision algorithms (spec 16, D-03, D-13, D-14, D-22, D-23).
 //! Every algorithm can be called directly without `DecisionRuntime`, or used through `DecisionProvider`.
 
-use crate::model::{BranchRng, HypotheticalModel};
+use crate::model::{add_within_limits, BranchRng, HypotheticalModel};
 use crate::protocol::{
     bad, DecisionContext, DecisionResult, DecisionStage, JobStatus, ProviderDescriptor, ResultKind, Score, WorkBudget,
 };
@@ -309,32 +309,44 @@ fn integer(state: &GoapState, fact: &str) -> Option<i64> {
 }
 
 /// One effect of an action on a state (spec 16; OR-01.T1). `Set` is the assignment the library has always had.
-/// `Add` is an arithmetic transformation: the fact's integer plus `delta`, saturating at the declared minimum
-/// and maximum or, where none is declared, at the integer type's bounds.
+/// `Add` is an arithmetic transformation: the fact's integer plus `delta` within the declared limits, by
+/// `model::add_within_limits`, the one definition the hypothetical model's `FactChange::Add` uses too: the sum
+/// saturates at the integer type's bounds, is held at a declared maximum, and is refused below a declared minimum
+/// (`PreconditionFailed`); a minimum above the maximum is refused (`InvalidSchema`).
 ///
-/// Unknown values have a defined behaviour (OR-01.T2): an `Add` to an absent fact, or one holding
-/// `Value::Unknown`, starts from zero; so does one to a fact of another type, though a problem that can give a
-/// number's fact another type is refused (`GoapSearch::new`). An `Add` whose minimum exceeds its maximum is
-/// refused there too; applied directly, the maximum wins.
+/// Unknown values have a defined behaviour (OR-01.T2; spec 5: "Distinguish unknown, absent, null, false, and
+/// zero"): an `Add` to an absent fact, or one holding `Value::Unknown`, starts from the effect's declared `default`
+/// and, with none declared, is refused with `UnknownReference`, as the model refuses an Add to a fact neither
+/// observed nor assumed. An unknown is never read as zero. An `Add` to a fact of another type is refused with
+/// `InvalidSchema` (and a problem that can give a number's fact another type is refused by `GoapSearch::new`). A
+/// refused effect leaves the state as it was; in a plan, the action is not applicable there.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
     Set(String, Value),
-    Add { fact: String, delta: i64, min: Option<i64>, max: Option<i64> },
+    Add { fact: String, delta: i64, min: Option<i64>, max: Option<i64>, default: Option<i64> },
 }
 
 impl Effect {
-    /// Applies the effect to `state` in place.
-    pub fn apply(&self, state: &mut GoapState) {
+    /// Applies the effect to `state` in place, or refuses it and leaves `state` as it was.
+    pub fn apply(&self, state: &mut GoapState) -> Result<()> {
         match self {
             Effect::Set(fact, value) => {
                 state.insert(fact.clone(), value.clone());
             }
-            Effect::Add { fact, delta, min, max } => {
-                let base = integer(state, fact).unwrap_or(0);
-                let next = base.saturating_add(*delta).max(min.unwrap_or(i64::MIN)).min(max.unwrap_or(i64::MAX));
+            Effect::Add { fact, delta, min, max, default } => {
+                let base = match state.get(fact) {
+                    Some(Value::Int(n)) => *n,
+                    None | Some(Value::Unknown) => default.ok_or_else(|| {
+                        NexusError::new(ErrorCode::UnknownReference, format!("Add({fact}, {delta}): {fact} is unknown and the effect declares no default"))
+                    })?,
+                    Some(other) => return Err(bad(&format!("Add({fact}, {delta}): {fact} holds {other:?}, not an integer"))),
+                };
+                let next = add_within_limits(base, *delta, *min, *max)
+                    .map_err(|e| NexusError::new(e.code, format!("Add({fact}, {delta}): {}", e.message)))?;
                 state.insert(fact.clone(), Value::Int(next));
             }
         }
+        Ok(())
     }
 
     /// The facts this effect reads or writes as numbers.
@@ -352,17 +364,20 @@ impl Effect {
         }
     }
 
-    /// As data: `{fact, set}` for `Set`, `{fact, add, min?, max?}` for `Add`.
+    /// As data: `{fact, set}` for `Set`, `{fact, add, min?, max?, default?}` for `Add`.
     pub fn to_value(&self) -> Value {
         match self {
             Effect::Set(fact, value) => Value::map([("fact", fact.as_str().into()), ("set", value.clone())]),
-            Effect::Add { fact, delta, min, max } => {
+            Effect::Add { fact, delta, min, max, default } => {
                 let mut m = vec![("fact", Value::from(fact.as_str())), ("add", Value::Int(*delta))];
                 if let Some(lo) = min {
                     m.push(("min", Value::Int(*lo)));
                 }
                 if let Some(hi) = max {
                     m.push(("max", Value::Int(*hi)));
+                }
+                if let Some(d) = default {
+                    m.push(("default", Value::Int(*d)));
                 }
                 Value::map(m)
             }
@@ -380,16 +395,17 @@ impl Effect {
         };
         match (v.get("set"), v.get("add")) {
             (Some(value), None) => Ok(Effect::Set(fact.into(), value.clone())),
-            (None, Some(Value::Int(delta))) => Ok(Effect::Add { fact: fact.into(), delta: *delta, min: bound("min")?, max: bound("max")? }),
+            (None, Some(Value::Int(delta))) => Ok(Effect::Add { fact: fact.into(), delta: *delta, min: bound("min")?, max: bound("max")?, default: bound("default")? }),
             _ => Err(bad(&format!("not an effect (one of set, or add with an integer): {v:?}"))),
         }
     }
 }
 
 /// One planning action. `preconditions` are the `Condition`s that must all hold for the action to apply, and
-/// `effects` the `Effect`s it applies in order. `requires_present` declares that the action applies only where
-/// every fact it compares or adds to is present: otherwise a comparison on an unknown value is false and an
-/// `Add` to one starts from zero (OR-01.T2).
+/// `effects` the `Effect`s it applies in order; the action applies only where every effect is defined (an `Add`
+/// to an unknown with no declared default, or one that would cross its minimum, makes it not applicable).
+/// `requires_present` declares that the action applies only where every fact it compares or adds to is present,
+/// so that not even an `Add`'s declared default stands in for an unknown (OR-01.T2).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct GoapAction {
     pub id: String,
@@ -412,17 +428,28 @@ impl GoapAction {
     }
 
     pub fn applicable(&self, state: &GoapState) -> bool {
-        self.preconditions.iter().all(|c| c.holds(state))
-            && (!self.requires_present || self.numeric_facts().iter().all(|f| integer(state, f).is_some()))
+        self.successor(state).is_some()
     }
 
-    /// The state after the action's effects, in order. The input is not mutated.
-    pub fn apply(&self, state: &GoapState) -> GoapState {
+    /// The state after the action's effects, in order, or the refusal of the first effect that is not defined there
+    /// (`Effect::apply`). The input is not mutated. Preconditions are not checked here: see `applicable`.
+    pub fn apply(&self, state: &GoapState) -> Result<GoapState> {
         let mut next = state.clone();
         for e in &self.effects {
-            e.apply(&mut next);
+            e.apply(&mut next)?;
         }
-        next
+        Ok(next)
+    }
+
+    /// The state the action leads to from `state`, when it is applicable there.
+    fn successor(&self, state: &GoapState) -> Option<GoapState> {
+        let ready = self.preconditions.iter().all(|c| c.holds(state))
+            && (!self.requires_present || self.numeric_facts().iter().all(|f| integer(state, f).is_some()));
+        if ready {
+            self.apply(state).ok()
+        } else {
+            None
+        }
     }
 
     /// As data: `{id, cost, preconditions, effects, requires_present}`, each condition and effect in its own data form.
@@ -586,10 +613,9 @@ impl GoapSearch {
                 return res;
             }
             for act in &self.actions {
-                if !act.applicable(&state) {
+                let Some(next) = act.successor(&state) else {
                     continue;
-                }
-                let next = act.apply(&state);
+                };
                 let ng = g + act.cost;
                 if self.best_g.get(&next).map_or(true, |&bg| ng < bg) {
                     self.best_g.insert(next.clone(), ng);

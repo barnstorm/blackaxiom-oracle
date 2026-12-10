@@ -37,10 +37,10 @@ fn submit(rt: &mut DecisionRuntime, op: &str, ctx: &DecisionContext) -> nexus::R
 fn a_low_cost_alternative_that_misses_the_deadline_is_rejected_and_a_feasible_one_is_selected() {
     let route = |id: &str, cost: i64, ticks: i64, coin: i64| {
         let mut preconditions = vec![Condition::Is("delivered".into(), false.into())];
-        let mut effects = vec![Effect::Set("delivered".into(), true.into()), Effect::Add { fact: "clock".into(), delta: ticks, min: None, max: None }];
+        let mut effects = vec![Effect::Set("delivered".into(), true.into()), Effect::Add { fact: "clock".into(), delta: ticks, min: None, max: None, default: None }];
         if coin > 0 {
             preconditions.push(Condition::AtLeast("coin".into(), coin));
-            effects.push(Effect::Add { fact: "coin".into(), delta: -coin, min: Some(0), max: None });
+            effects.push(Effect::Add { fact: "coin".into(), delta: -coin, min: Some(0), max: None, default: None });
         }
         GoapAction { id: id.into(), cost, preconditions, effects, requires_present: true }
     };
@@ -93,10 +93,10 @@ fn a_low_cost_alternative_that_misses_the_deadline_is_rejected_and_a_feasible_on
 fn typed_actions_given_as_data_in_the_context_plan_as_the_configured_ones_do() {
     let route = |id: &str, cost: i64, ticks: i64, coin: i64| {
         let mut preconditions = vec![Condition::Is("delivered".into(), false.into())];
-        let mut effects = vec![Effect::Set("delivered".into(), true.into()), Effect::Add { fact: "clock".into(), delta: ticks, min: None, max: None }];
+        let mut effects = vec![Effect::Set("delivered".into(), true.into()), Effect::Add { fact: "clock".into(), delta: ticks, min: None, max: None, default: None }];
         if coin > 0 {
             preconditions.push(Condition::AtLeast("coin".into(), coin));
-            effects.push(Effect::Add { fact: "coin".into(), delta: -coin, min: Some(0), max: None });
+            effects.push(Effect::Add { fact: "coin".into(), delta: -coin, min: Some(0), max: None, default: None });
         }
         GoapAction { id: id.into(), cost, preconditions, effects, requires_present: true }
     };
@@ -112,10 +112,10 @@ fn typed_actions_given_as_data_in_the_context_plan_as_the_configured_ones_do() {
         ],
         effects: vec![
             Effect::Set("flag".into(), false.into()),
-            Effect::Add { fact: "a".into(), delta: -3, min: Some(0), max: None },
-            Effect::Add { fact: "b".into(), delta: 2, min: None, max: Some(8) },
-            Effect::Add { fact: "c".into(), delta: 1, min: Some(-1), max: Some(1) },
-            Effect::Add { fact: "d".into(), delta: 5, min: None, max: None },
+            Effect::Add { fact: "a".into(), delta: -3, min: Some(0), max: None, default: None },
+            Effect::Add { fact: "b".into(), delta: 2, min: None, max: Some(8), default: None },
+            Effect::Add { fact: "c".into(), delta: 1, min: Some(-1), max: Some(1), default: None },
+            Effect::Add { fact: "d".into(), delta: 5, min: None, max: None, default: None },
         ],
         requires_present: false,
     };

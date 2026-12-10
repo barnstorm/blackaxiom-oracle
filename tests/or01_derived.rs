@@ -70,7 +70,7 @@ fn or01_t1_numeric_threshold_through_derived_facts() {
     for id in &plan {
         let action = by_id(id);
         assert!(action.applicable(&state), "{id} on {state:?}");
-        state = action.apply(&state);
+        state = action.apply(&state).unwrap();
         staircase.push(state.clone());
     }
     assert_eq!(staircase, [count(1), count(2), count(3)]);

@@ -128,14 +128,15 @@ fn one_fixture_evaluates_two_actions_and_reports_each_ones_outcome_distribution(
 /// spec 15: "A branch shall not modify its parent or send live requests"; spec 15.1: "Hypothetical sampling
 /// shall not advance the live world's random stream"). Two searches under one seed select the same action
 /// and report the same result; after each, the model is as it was before: its state, its hash and its rng.
-/// `HypotheticalModel` has no `hash` operation (spec 15 lists one; not built), so the hash here is a
-/// fingerprint of the whole model, private fields included, through its `Debug` rendering.
+/// Besides the model's own `hash` (spec 15), which covers the model state but not its random stream, the
+/// model is fingerprinted whole, private fields included, through its `Debug` rendering.
 #[test]
 fn the_same_seed_selects_the_same_action_and_the_search_changes_no_authoritative_state() {
     let model = CardGameModel::new(123, vec![2, 7, 10], vec![3, 6, 9], vec![1, 4, 5, 8]);
     let before = model.clone();
     let hash_before = json::hash(&Value::Str(format!("{model:?}")));
     let rng_before = model.rng.clone();
+    let own_hash = model.hash();
 
     let first = mcts_search(&model, 99, 60);
     assert!(first.best_action.is_some());
@@ -144,6 +145,7 @@ fn the_same_seed_selects_the_same_action_and_the_search_changes_no_authoritative
     assert_eq!(model.rng, rng_before);
     assert_eq!(model.rng.draws, 0);
 
+    assert_eq!(model.hash(), own_hash);
     let second = mcts_search(&model, 99, 60);
     assert_eq!(first, second, "two searches under one seed disagree");
     assert_eq!(model, before);
@@ -627,23 +629,28 @@ mod typed_reference {
                     named.push(fact);
                 }
             }
-            return named.iter().all(|f| int(s, f).is_some());
+            if !named.iter().all(|f| int(s, f).is_some()) {
+                return false;
+            }
         }
-        true
+        apply(a, s).is_some()
     }
 
-    pub fn apply(a: &GoapAction, s: &GoapState) -> GoapState {
+    /// The documented reading of the effects, in order: an Add starts from the fact's integer or, where the fact is
+    /// unknown, from the effect's declared default, and is undefined with neither; the sum saturates at the type's
+    /// bounds, is held at a maximum and is undefined below a minimum. An undefined effect makes the action inapplicable.
+    pub fn apply(a: &GoapAction, s: &GoapState) -> Option<GoapState> {
         let mut next = s.clone();
         for e in &a.effects {
             match e {
                 Effect::Set(f, v) => {
                     next.insert(f.clone(), v.clone());
                 }
-                Effect::Add { fact, delta, min, max } => {
-                    let base = int(&next, fact).unwrap_or(0);
+                Effect::Add { fact, delta, min, max, default } => {
+                    let base = int(&next, fact).or(*default)?;
                     let mut n = base.checked_add(*delta).unwrap_or(if *delta > 0 { i64::MAX } else { i64::MIN });
-                    if let Some(lo) = min {
-                        n = n.max(*lo);
+                    if min.is_some_and(|lo| n < lo) {
+                        return None;
                     }
                     if let Some(hi) = max {
                         n = n.min(*hi);
@@ -652,7 +659,7 @@ mod typed_reference {
                 }
             }
         }
-        next
+        Some(next)
     }
 
     /// Dijkstra over every reachable state: the least cost of a state that meets every goal condition.
@@ -668,7 +675,7 @@ mod typed_reference {
             }
             for a in &p.actions {
                 if applicable(a, &state) {
-                    let next = apply(a, &state);
+                    let next = apply(a, &state).unwrap();
                     let c = cost + a.cost;
                     if best.get(&next).map_or(true, |b| c < *b) {
                         best.insert(next.clone(), c);
@@ -684,7 +691,7 @@ mod typed_reference {
 /// A bounded typed problem: three integer facts with values in [0, 4], each absent from the initial state one time in
 /// five (an unknown value); a goal of one to three conditions drawn from `AtLeast`, `AtMost`, `Compare` with any of
 /// the six relations and `Is`; two to six actions of cost 0 to 3 with up to two such preconditions, one to three
-/// effects (an `Add` of -2 to 2 held to [0, 4], or a `Set`), `requires_present` one time in four. One action is made
+/// effects (an `Add` of -2 to 2 held to [0, 4], with a declared default one time in three, or a `Set`), `requires_present` one time in four. One action is made
 /// wide: it sets every fact named by a threshold or equality goal condition to a value that meets it.
 fn typed_problem(rng: &mut BranchRng) -> TypedProblem {
     let facts = ["a", "b", "c"];
@@ -714,7 +721,8 @@ fn typed_problem(rng: &mut BranchRng) -> TypedProblem {
                     if rng.below(3) == 0 {
                         Effect::Set(pick(rng), Value::Int(rng.below(5) as i64))
                     } else {
-                        Effect::Add { fact: pick(rng), delta: rng.below(5) as i64 - 2, min: Some(0), max: Some(4) }
+                        let default = if rng.below(3) == 0 { Some(rng.below(5) as i64) } else { None };
+                        Effect::Add { fact: pick(rng), delta: rng.below(5) as i64 - 2, min: Some(0), max: Some(4), default }
                     }
                 })
                 .collect(),
@@ -740,7 +748,7 @@ fn typed_problem(rng: &mut BranchRng) -> TypedProblem {
 /// search with an admissible heuristic when optimality is requested"): on 1000 seeded typed problems `plan_goap`
 /// gives the reference's least cost, or proves infeasibility where the reference finds no plan; each returned plan
 /// replays under the reference's reading (each step applicable, the goal met at the end, the costs summing to the
-/// cost reported). The problems include unknown values, `requires_present`, zero-cost actions and actions whose
+/// cost reported). The problems include unknown values, declared defaults, `requires_present`, zero-cost actions and actions whose
 /// effects meet several goal conditions, and the plans found use them: the counts are asserted.
 #[test]
 fn or01_t3_typed_goap_minimum_cost_against_reference_search() {
@@ -748,7 +756,7 @@ fn or01_t3_typed_goap_minimum_cost_against_reference_search() {
     // needs ready at least 1) raises all three, `direct` (cost 3) raises all three at once. The least cost is 2 by
     // [setup, triple]; a heuristic that counts unmet goal conditions pops `direct` first and returns cost 3.
     let at_least_one = |f: &str| Condition::AtLeast(f.into(), 1);
-    let raise = |f: &str| Effect::Add { fact: f.into(), delta: 1, min: Some(0), max: Some(1) };
+    let raise = |f: &str| Effect::Add { fact: f.into(), delta: 1, min: Some(0), max: Some(1), default: None };
     let hand = TypedProblem {
         initial: ["a", "b", "c", "ready"].iter().map(|f| (f.to_string(), Value::Int(0))).collect(),
         goal: vec![at_least_one("a"), at_least_one("b"), at_least_one("c")],
@@ -765,7 +773,7 @@ fn or01_t3_typed_goap_minimum_cost_against_reference_search() {
     );
 
     let mut disagreements = Vec::new();
-    let (mut solved, mut infeasible, mut zero_cost, mut wide, mut with_unknown) = (0, 0, 0, 0, 0);
+    let (mut solved, mut infeasible, mut zero_cost, mut wide, mut with_unknown, mut from_default) = (0, 0, 0, 0, 0, 0);
     for seed in 0..1000u64 {
         let p = typed_problem(&mut BranchRng::seeded(seed, "or01_t3_typed"));
         let reference = typed_reference::min_cost(&p);
@@ -778,7 +786,10 @@ fn or01_t3_typed_goap_minimum_cost_against_reference_search() {
                 let mut legal = true;
                 for a in &steps {
                     legal &= typed_reference::applicable(a, &state);
-                    state = typed_reference::apply(a, &state);
+                    state = match typed_reference::apply(a, &state) {
+                        Some(next) => next,
+                        None => break,
+                    };
                 }
                 legal &= p.goal.iter().all(|c| typed_reference::holds(c, &state));
                 if steps.iter().any(|a| a.cost == 0) {
@@ -798,6 +809,16 @@ fn or01_t3_typed_goap_minimum_cost_against_reference_search() {
                 if p.initial.len() < 3 && !plan.is_empty() {
                     with_unknown += 1;
                 }
+                // A step that adds to a fact unknown where it is taken, so starts from its declared default.
+                let mut s = p.initial.clone();
+                let mut used_default = false;
+                for a in &steps {
+                    used_default |= a.effects.iter().any(|e| matches!(e, Effect::Add { fact, default: Some(_), .. } if !matches!(s.get(fact), Some(Value::Int(_)))));
+                    s = typed_reference::apply(a, &s).unwrap_or(s);
+                }
+                if used_default {
+                    from_default += 1;
+                }
                 legal && cost == found && steps.iter().map(|a| a.cost).sum::<i64>() == *found
             }
             (None, GoapOutcome::ProvenInfeasible { .. }) => {
@@ -815,5 +836,6 @@ fn or01_t3_typed_goap_minimum_cost_against_reference_search() {
     assert!(zero_cost >= 50, "plans with a zero-cost action: {zero_cost}");
     assert!(wide >= 50, "plans with an action meeting several goal conditions: {wide}");
     assert!(with_unknown >= 50, "plans from a state with an unknown value: {with_unknown}");
+    assert!(from_default >= 20, "plans whose Add starts from a declared default: {from_default}");
 }
 

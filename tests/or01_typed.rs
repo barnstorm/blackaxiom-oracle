@@ -4,7 +4,12 @@
 //! goal and `Condition::Is` / `Effect::Set` mean what the maps meant, and the last test here holds them to it.
 
 use nexus::{ErrorCode, Value};
+mod common;
+
+use common::{fact, MockWorld};
+use nexus::{Observer, Provider};
 use oracle::algorithms::*;
+use oracle::model::{Assumptions, FactChange, HypotheticalModel, ProviderAction, ProviderModel};
 use oracle::protocol::*;
 use oracle::provider::DecisionProvider;
 use std::collections::BTreeMap;
@@ -18,7 +23,7 @@ fn gather() -> GoapAction {
     GoapAction {
         id: "gather".into(),
         cost: 1,
-        effects: vec![Effect::Add { fact: "wood".into(), delta: 1, min: Some(0), max: Some(5) }],
+        effects: vec![Effect::Add { fact: "wood".into(), delta: 1, min: Some(0), max: Some(5), default: None }],
         ..Default::default()
     }
 }
@@ -55,7 +60,7 @@ fn a_numeric_threshold_through_successive_transformations_with_no_mutation_of_th
     for id in &plan {
         let action = by_id(id);
         assert!(action.applicable(&state), "{id} on {state:?}");
-        state = action.apply(&state);
+        state = action.apply(&state).unwrap();
         staircase.push(state.clone());
     }
     assert_eq!(staircase, [count(1), count(2), count(3)]);
@@ -72,7 +77,7 @@ fn a_numeric_threshold_through_successive_transformations_with_no_mutation_of_th
     // Above the declared maximum: no plan, a disposition. The bound saturates, so a sixth gathering leaves the
     // count where it is and the search ends rather than looping.
     assert!(matches!(plan_goap(count(0), vec![Condition::AtLeast("wood".into(), 6)], actions.clone(), 100).unwrap(), GoapOutcome::ProvenInfeasible { .. }));
-    assert_eq!(gather().apply(&count(5)), count(5));
+    assert_eq!(gather().apply(&count(5)).unwrap(), count(5));
 
     // The chain: four gatherings and two sawings give eight planks at cost 8 (4 x 1 + 2 x 2), and wood never
     // drops below its minimum.
@@ -81,13 +86,16 @@ fn a_numeric_threshold_through_successive_transformations_with_no_mutation_of_th
         cost: 2,
         preconditions: vec![Condition::AtLeast("wood".into(), 2)],
         effects: vec![
-            Effect::Add { fact: "wood".into(), delta: -2, min: Some(0), max: Some(5) },
-            Effect::Add { fact: "planks".into(), delta: 4, min: Some(0), max: None },
+            Effect::Add { fact: "wood".into(), delta: -2, min: Some(0), max: Some(5), default: None },
+            Effect::Add { fact: "planks".into(), delta: 4, min: Some(0), max: None, default: None },
         ],
         ..Default::default()
     };
     let chain = vec![gather(), saw];
-    let initial = count(0);
+    // The planks are known to be none at the start: an Add to an unknown count would not start from zero.
+    let mut initial = count(0);
+    initial.insert("planks".into(), Value::Int(0));
+    assert!(matches!(plan_goap(count(0), vec![Condition::AtLeast("planks".into(), 8)], chain.clone(), 10_000).unwrap(), GoapOutcome::ProvenInfeasible { .. }));
     let (plan, cost) = solved(plan_goap(initial.clone(), vec![Condition::AtLeast("planks".into(), 8)], chain.clone(), 10_000).unwrap());
     assert_eq!(cost, 8, "{plan:?}");
     assert_eq!(plan.iter().filter(|id| *id == "gather").count(), 4, "{plan:?}");
@@ -96,11 +104,11 @@ fn a_numeric_threshold_through_successive_transformations_with_no_mutation_of_th
     for id in &plan {
         let action = chain.iter().find(|a| a.id == *id).unwrap();
         assert!(action.applicable(&state), "{id} on {state:?}");
-        state = action.apply(&state);
+        state = action.apply(&state).unwrap();
     }
     assert_eq!(state.get("planks"), Some(&Value::Int(8)));
     assert_eq!(state.get("wood"), Some(&Value::Int(0)));
-    assert_eq!(initial, count(0));
+    assert_eq!(initial, GoapState::from([("wood".into(), Value::Int(0)), ("planks".into(), Value::Int(0))]));
 }
 
 /// OR-01.T2: "A plan can evaluate a relation between two permitted state values." `Compare(left, op, right)`
@@ -130,8 +138,8 @@ fn a_plan_evaluates_a_relation_between_two_state_values() {
         cost: 1,
         preconditions: vec![Condition::Compare("wood".into(), CompareOp::Greater, "stone".into())],
         effects: vec![
-            Effect::Add { fact: "wood".into(), delta: -2, min: Some(0), max: None },
-            Effect::Add { fact: "stone".into(), delta: 2, min: None, max: None },
+            Effect::Add { fact: "wood".into(), delta: -2, min: Some(0), max: None, default: None },
+            Effect::Add { fact: "stone".into(), delta: 2, min: None, max: None, default: None },
         ],
         ..Default::default()
     };
@@ -139,8 +147,8 @@ fn a_plan_evaluates_a_relation_between_two_state_values() {
     let (plan, cost) = solved(plan_goap(stock(4, 2), goal.clone(), vec![trade.clone()], 100).unwrap());
     assert_eq!(plan, ["trade"]);
     assert_eq!(cost, 1);
-    assert_eq!(trade.apply(&stock(4, 2)), stock(2, 4));
-    assert!(goal.iter().all(|c| c.holds(&trade.apply(&stock(4, 2)))));
+    assert_eq!(trade.apply(&stock(4, 2)).unwrap(), stock(2, 4));
+    assert!(goal.iter().all(|c| c.holds(&trade.apply(&stock(4, 2)).unwrap())));
     // From the other side of the action's relation, with that relation itself as the goal, the action never
     // applies and no plan exists; at equality neither strict relation holds.
     let more_wood = || vec![Condition::Compare("wood".into(), CompareOp::Greater, "stone".into())];
@@ -162,14 +170,17 @@ fn a_plan_evaluates_a_relation_between_two_state_values() {
     assert_eq!(res.proposal.get("steps"), Some(&Value::List(vec!["trade".into()])));
 }
 
-/// OR-01.T2: "Invalid types and unknown values have defined behavior." An unknown value is a fact absent from the
-/// state, or one holding `Value::Unknown`. A comparison on an unknown value is false, whichever direction it is
-/// read (`AtMost(wood, 5)` is false on an unknown although zero would pass it). An `Add` on an unknown fact starts
-/// from zero. An action that declares `requires_present` is applicable only where every fact it compares or adds to
-/// is present: its `Add` does not start from zero, because the action does not apply. In a plan, the same: with
-/// presence required the count can only be raised where it already exists.
+/// OR-01.T2: "Invalid types and unknown values have defined behavior" (spec 5: "Distinguish unknown, absent, null,
+/// false, and zero"). An unknown value is a fact absent from the state, or one holding `Value::Unknown`. A comparison
+/// on an unknown value is false, whichever direction it is read (`AtMost(wood, 5)` is false on an unknown although
+/// zero would pass it). An `Add` on an unknown fact is never read as zero: with no declared default it is refused
+/// with `UNKNOWN_REFERENCE`, the state left as it was, so it never produces a known integer, and an action that needs
+/// it is not applicable; a plan that needs it is proven infeasible, directly and through the provider. A declared
+/// default is the value the Add starts from: 0 gives the old plan, 3 a shorter one, so the default is what is used.
+/// An action that declares `requires_present` is applicable only where every fact it compares or adds to is present:
+/// not even a declared default stands in for an unknown there.
 #[test]
-fn an_unknown_value_is_false_and_an_add_starts_from_zero_unless_present_is_required() {
+fn an_unknown_value_is_false_and_an_add_to_it_needs_a_declared_default() {
     let absent = GoapState::new();
     let unknown = GoapState::from([("wood".into(), Value::Unknown)]);
     for state in [&absent, &unknown] {
@@ -178,30 +189,81 @@ fn an_unknown_value_is_false_and_an_add_starts_from_zero_unless_present_is_requi
         assert!(!Condition::AtMost("wood".into(), 5).holds(state), "a comparison with an unknown value is false");
         assert!(!Condition::Compare("wood".into(), CompareOp::Equal, "wood".into()).holds(state), "even a fact against itself");
     }
-    assert_eq!(gather().apply(&absent), count(1), "an Add starts from zero");
-    assert_eq!(gather().apply(&unknown), count(1));
+    // No declared default: refused, never a known integer, the state as it was.
+    for state in [&absent, &unknown] {
+        let err = gather().apply(state).unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnknownReference, "{err}");
+        assert!(err.message.contains("wood"), "the refusal names the fact: {err}");
+        assert!(!gather().applicable(state), "an action whose Add is undefined is not applicable");
+        let mut direct = state.clone();
+        let err = gather().effects[0].apply(&mut direct).unwrap_err();
+        assert_eq!(err.code, ErrorCode::UnknownReference);
+        assert_eq!(&direct, state, "a refused effect writes nothing");
+        assert_eq!(direct.get("wood").and_then(Value::as_int), None, "no known integer is produced");
+    }
+    let goal = || vec![Condition::AtLeast("wood".into(), 2)];
+    assert!(matches!(plan_goap(absent.clone(), goal(), vec![gather()], 100).unwrap(), GoapOutcome::ProvenInfeasible { .. }));
+    assert!(matches!(plan_goap(unknown.clone(), goal(), vec![gather()], 100).unwrap(), GoapOutcome::ProvenInfeasible { .. }));
+    let mut provider = GoapProvider::new("t:goap", vec![gather()]).unwrap();
+    let mut ctx = DecisionContext::new("job:unknown", "agent:1", DecisionStage::Planning, 1, 1);
+    ctx.payload = Value::map([("initial", Value::Map(unknown.clone())), ("goal", Value::List(goal().iter().map(Condition::to_value).collect()))]);
+    provider.begin(&ctx).unwrap();
+    let res = provider.advance("job:unknown", &WorkBudget::single("node_expansion", 100)).unwrap();
+    assert_eq!((res.status, res.kind, res.reason_code.as_str()), (JobStatus::Completed, ResultKind::NoDecision, "PROVEN_INFEASIBLE"));
+
+    // A declared default is used: from 0, two gatherings; from 3, one.
+    let gather_from = |d: i64| {
+        let mut g = gather();
+        g.effects = vec![Effect::Add { fact: "wood".into(), delta: 1, min: Some(0), max: Some(5), default: Some(d) }];
+        g
+    };
+    assert_eq!(gather_from(0).apply(&absent).unwrap(), count(1));
+    assert_eq!(gather_from(0).apply(&unknown).unwrap(), count(1));
+    assert_eq!(gather_from(3).apply(&absent).unwrap(), count(4));
+    assert_eq!(gather_from(3).apply(&count(1)).unwrap(), count(2), "a known value is used, not the default");
+    assert_eq!(solved(plan_goap(absent.clone(), goal(), vec![gather_from(0)], 100).unwrap()), (vec!["gather".to_string(), "gather".to_string()], 2));
+    assert_eq!(solved(plan_goap(unknown.clone(), goal(), vec![gather_from(3)], 100).unwrap()), (vec!["gather".to_string()], 1));
+    // The default crosses the data form and plans the same through the provider.
+    let as_data = gather_from(3).to_value();
+    assert_eq!(as_data.get("effects").and_then(Value::as_list).unwrap()[0].get("default"), Some(&Value::Int(3)));
+    assert_eq!(GoapAction::from_value(&as_data).unwrap(), gather_from(3));
+    let mut provider = GoapProvider::new("t:goap", vec![]).unwrap();
+    let mut ctx = DecisionContext::new("job:default", "agent:1", DecisionStage::Planning, 1, 1);
+    ctx.payload = Value::map([
+        ("initial", Value::Map(unknown.clone())),
+        ("goal", Value::List(goal().iter().map(Condition::to_value).collect())),
+        ("actions", Value::List(vec![as_data])),
+    ]);
+    provider.begin(&ctx).unwrap();
+    let res = provider.advance("job:default", &WorkBudget::single("node_expansion", 100)).unwrap();
+    assert_eq!(res.proposal.get("steps"), Some(&Value::List(vec!["gather".into()])));
+    // Presence required: the default does not stand in.
+    let mut present_only = gather_from(0);
+    present_only.requires_present = true;
+    assert!(!present_only.applicable(&absent));
+    assert!(present_only.applicable(&count(1)));
 
     let saw = GoapAction {
         id: "saw".into(),
         cost: 1,
         preconditions: vec![Condition::AtLeast("wood".into(), 2)],
-        effects: vec![Effect::Add { fact: "planks".into(), delta: 4, min: None, max: None }],
+        effects: vec![Effect::Add { fact: "planks".into(), delta: 4, min: None, max: None, default: None }],
         ..Default::default()
     };
     assert!(!saw.applicable(&absent), "a comparison on an unknown is false, so the action does not apply");
 
     let mut gather_present = gather();
     gather_present.requires_present = true;
-    assert!(!gather_present.applicable(&absent), "with presence required the Add does not start from zero: the action does not apply");
+    assert!(!gather_present.applicable(&absent), "with presence required the action does not apply to an unknown");
     assert!(!gather_present.applicable(&unknown));
     assert!(gather_present.applicable(&count(2)));
-    assert_eq!(gather_present.apply(&count(2)), count(3));
+    assert_eq!(gather_present.apply(&count(2)).unwrap(), count(3));
     // Presence is required of every fact the action compares or adds to.
     let swap = GoapAction {
         id: "swap".into(),
         cost: 1,
         preconditions: vec![Condition::Compare("wood".into(), CompareOp::Greater, "stone".into())],
-        effects: vec![Effect::Add { fact: "gold".into(), delta: 1, min: None, max: None }],
+        effects: vec![Effect::Add { fact: "gold".into(), delta: 1, min: None, max: None, default: None }],
         requires_present: true,
         ..Default::default()
     };
@@ -216,9 +278,6 @@ fn an_unknown_value_is_false_and_an_add_starts_from_zero_unless_present_is_requi
     assert_eq!(plan, ["gather", "gather"]);
     assert_eq!(cost, 2);
     assert!(matches!(plan_goap(absent.clone(), goal, vec![gather_present], 100).unwrap(), GoapOutcome::ProvenInfeasible { .. }));
-    let (plan, cost) = solved(plan_goap(absent.clone(), vec![Condition::AtLeast("wood".into(), 2)], vec![gather()], 100).unwrap());
-    assert_eq!(plan, ["gather", "gather"], "without presence required the plan starts from zero");
-    assert_eq!(cost, 2);
     assert_eq!(absent, GoapState::new());
 }
 
@@ -248,7 +307,7 @@ fn a_type_mismatch_is_refused_when_the_action_is_defined() {
         (GoapAction { id: "most".into(), cost: 1, preconditions: vec![Condition::AtMost("flag".into(), 3)], ..Default::default() }, "flag"),
         (GoapAction { id: "left".into(), cost: 1, preconditions: vec![Condition::Compare("flag".into(), CompareOp::Less, "other".into())], ..Default::default() }, "flag"),
         (GoapAction { id: "right".into(), cost: 1, preconditions: vec![Condition::Compare("other".into(), CompareOp::Less, "flag".into())], ..Default::default() }, "flag"),
-        (GoapAction { id: "add".into(), cost: 1, effects: vec![Effect::Add { fact: "flag".into(), delta: 1, min: None, max: None }], ..Default::default() }, "flag"),
+        (GoapAction { id: "add".into(), cost: 1, effects: vec![Effect::Add { fact: "flag".into(), delta: 1, min: None, max: None, default: None }], ..Default::default() }, "flag"),
     ];
     for (action, fact) in &uses {
         is_refused(plan_goap(flag_true.clone(), done(), vec![action.clone()], 100), &action.id, fact);
@@ -269,7 +328,7 @@ fn a_type_mismatch_is_refused_when_the_action_is_defined() {
     let bad_bounds = GoapAction {
         id: "bad".into(),
         cost: 1,
-        effects: vec![Effect::Add { fact: "wood".into(), delta: 1, min: Some(5), max: Some(1) }],
+        effects: vec![Effect::Add { fact: "wood".into(), delta: 1, min: Some(5), max: Some(1), default: None }],
         ..Default::default()
     };
     let err = plan_goap(count(0), Goal::default(), vec![bad_bounds], 100).err().unwrap();
@@ -287,12 +346,12 @@ fn a_type_mismatch_is_refused_when_the_action_is_defined() {
         id: "raise".into(),
         cost: 1,
         preconditions: vec![Condition::Is("flag".into(), false.into())],
-        effects: vec![Effect::Set("flag".into(), true.into()), Effect::Add { fact: "wood".into(), delta: 1, min: None, max: None }],
+        effects: vec![Effect::Set("flag".into(), true.into()), Effect::Add { fact: "wood".into(), delta: 1, min: None, max: None, default: None }],
         ..Default::default()
     };
     let (plan, cost) = solved(plan_goap(flag_true.clone(), vec![Condition::Is("flag".into(), true.into())], vec![ok], 100).unwrap());
     assert_eq!((plan, cost), (vec![], 0));
-    let add_wood = GoapAction { id: "add_wood".into(), cost: 1, effects: vec![Effect::Add { fact: "wood".into(), delta: 1, min: None, max: None }], ..Default::default() };
+    let add_wood = GoapAction { id: "add_wood".into(), cost: 1, effects: vec![Effect::Add { fact: "wood".into(), delta: 1, min: None, max: None, default: None }], ..Default::default() };
     let (plan, _) = solved(plan_goap(count(1), vec![Condition::AtLeast("wood".into(), 2)], vec![add_wood], 100).unwrap());
     assert_eq!(plan, ["add_wood"]);
 }
@@ -352,7 +411,7 @@ fn equality_and_assignment_still_work_as_before() {
     assert!(actions[1].applicable(&GoapState::from([("has_axe".into(), true.into())])));
     // Assignments apply in order: the last one on a fact is the one that stands.
     let twice = GoapAction { id: "twice".into(), cost: 1, effects: vec![Effect::Set("has_axe".into(), true.into()), Effect::Set("has_axe".into(), false.into())], ..Default::default() };
-    assert_eq!(twice.apply(&init).get("has_axe"), Some(&Value::Bool(false)));
+    assert_eq!(twice.apply(&init).unwrap().get("has_axe"), Some(&Value::Bool(false)));
 }
 
 /// OR-01.T2, the CSP defect (spec 16: Constraints take "Variables, finite domains, constraints"; spec 16.1: the
@@ -448,8 +507,8 @@ fn capped_with_ghost() -> CspProblem {
 /// OR-01, the correction: "Define arithmetic limits." An `Add` is held to its declared minimum and maximum, and where
 /// none is declared, to the integer type's own bounds: it saturates at `i64::MAX` and `i64::MIN` and never wraps.
 /// Directly: one below the maximum plus 5 is the maximum, and the maximum plus anything stays there; the minimum
-/// likewise downwards; a declared bound inside the range is the limit instead, and with both declared the maximum
-/// wins where they would cross. In a plan: from three below the maximum, `boost` (+2) twice meets `AtLeast(x, MAX)`
+/// likewise downwards; a declared maximum inside the range holds the sum at it, a declared minimum is a floor the Add
+/// may not cross (`PRECONDITION_FAILED`), and bounds that cross are refused (`INVALID_SCHEMA`). In a plan: from three below the maximum, `boost` (+2) twice meets `AtLeast(x, MAX)`
 /// at cost 2, ending exactly at the maximum; a goal past the maximum cannot be met, and because saturation is a fixed
 /// point the search ends with a proof rather than running on. `sink` (-10) once meets `AtMost(x, MIN)` from one above
 /// the minimum.
@@ -459,28 +518,100 @@ fn arithmetic_saturates_at_the_integer_type_bounds_where_no_limit_is_declared() 
     let add = |delta: i64, min: Option<i64>, max: Option<i64>| GoapAction {
         id: if delta >= 0 { "boost".into() } else { "sink".into() },
         cost: 1,
-        effects: vec![Effect::Add { fact: "x".into(), delta, min, max }],
+        effects: vec![Effect::Add { fact: "x".into(), delta, min, max, default: None }],
         ..Default::default()
     };
-    assert_eq!(add(5, None, None).apply(&x(i64::MAX - 1)), x(i64::MAX));
-    assert_eq!(add(i64::MAX, None, None).apply(&x(i64::MAX)), x(i64::MAX));
-    assert_eq!(add(-5, None, None).apply(&x(i64::MIN + 1)), x(i64::MIN));
-    assert_eq!(add(i64::MIN, None, None).apply(&x(-1)), x(i64::MIN));
-    assert_eq!(add(i64::MIN, None, None).apply(&x(i64::MIN)), x(i64::MIN));
-    assert_eq!(add(i64::MAX, None, None).apply(&GoapState::new()), x(i64::MAX), "an unknown starts from zero, then saturates");
-    // Declared limits are the limits where they are declared.
-    assert_eq!(add(i64::MAX, None, Some(100)).apply(&x(i64::MAX - 1)), x(100));
-    assert_eq!(add(i64::MIN, Some(-100), None).apply(&x(i64::MIN + 1)), x(-100));
+    let applied = |a: GoapAction, s: GoapState| a.apply(&s).unwrap();
+    assert_eq!(applied(add(5, None, None), x(i64::MAX - 1)), x(i64::MAX));
+    assert_eq!(applied(add(i64::MAX, None, None), x(i64::MAX)), x(i64::MAX));
+    assert_eq!(applied(add(-5, None, None), x(i64::MIN + 1)), x(i64::MIN));
+    assert_eq!(applied(add(i64::MIN, None, None), x(-1)), x(i64::MIN));
+    assert_eq!(applied(add(i64::MIN, None, None), x(i64::MIN)), x(i64::MIN));
+    // Declared limits are the limits where they are declared: a maximum holds the sum at it, a minimum is a floor
+    // the Add may not cross (refused, the state as it was), and bounds that cross are refused.
+    assert_eq!(applied(add(i64::MAX, None, Some(100)), x(i64::MAX - 1)), x(100));
+    assert_eq!(applied(add(-5, Some(-100), None), x(-90)), x(-95));
+    assert_eq!(applied(add(-10, Some(-100), None), x(-90)), x(-100), "the minimum itself is reached");
+    assert_eq!(add(i64::MIN, Some(-100), None).apply(&x(0)).unwrap_err().code, ErrorCode::PreconditionFailed);
     let mut crossed = add(1, Some(10), Some(5));
     crossed.id = "crossed".into();
-    assert_eq!(crossed.apply(&x(0)), x(5), "applied directly, the maximum wins where the bounds cross");
+    assert_eq!(crossed.apply(&x(0)).unwrap_err().code, ErrorCode::InvalidSchema, "applied directly, crossed bounds are refused");
 
     let boost = add(2, None, None);
     let (plan, cost) = solved(plan_goap(x(i64::MAX - 3), vec![Condition::AtLeast("x".into(), i64::MAX)], vec![boost.clone()], 100).unwrap());
     assert_eq!((plan.clone(), cost), (vec!["boost".to_string(), "boost".to_string()], 2));
-    assert_eq!(boost.apply(&boost.apply(&x(i64::MAX - 3))), x(i64::MAX));
+    assert_eq!(applied(boost.clone(), applied(boost.clone(), x(i64::MAX - 3))), x(i64::MAX));
     let unreachable = vec![Condition::AtLeast("x".into(), i64::MAX), Condition::Is("done".into(), true.into())];
     assert!(matches!(plan_goap(x(i64::MAX - 3), unreachable, vec![boost], 100).unwrap(), GoapOutcome::ProvenInfeasible { .. }), "saturation ends the search");
     let (plan, cost) = solved(plan_goap(x(i64::MIN + 1), vec![Condition::AtMost("x".into(), i64::MIN)], vec![add(-10, None, None)], 100).unwrap());
     assert_eq!((plan, cost), (vec!["sink".to_string()], 1));
+}
+
+/// OR-01, the correction ("Define arithmetic limits and unknown-value behavior"), and rule 2 (one operation, one
+/// meaning): GOAP's `Effect::Add` and the hypothetical model's `FactChange::Add` are the same Add. For each case, the
+/// same current value, delta and limits are given to both: an Add on an `x` of 5 in a GOAP state, and an Add on the
+/// observed fact `camp.x` = 5 in a model built from permitted facts. Within the limits, at the maximum, at and below
+/// the minimum, with crossed limits and at the integer type's bounds they give the same value or the same refusal
+/// (`PRECONDITION_FAILED` below a minimum, `INVALID_SCHEMA` for crossed limits), and a refusal leaves both as they
+/// were. On an unknown, both refuse with `UNKNOWN_REFERENCE`: GOAP with no declared default, the model with no
+/// assumption; neither reads it as zero.
+#[test]
+fn effect_add_and_fact_change_add_give_the_same_result_or_the_same_refusal() {
+    let world = |v: i64| MockWorld::new("r1", 1, vec![fact("camp", "x", v, "public", 1)]);
+    let observer = Observer::scoped("agent.1", &["public"]);
+    let model_add = |current: i64, delta: i64, min: Option<i64>, max: Option<i64>| -> nexus::Result<i64> {
+        let w = world(current);
+        let frontier = w.get_frontier("world").unwrap();
+        let action = ProviderAction { id: "add".into(), subject: "camp".into(), predicate: "x".into(), change: FactChange::Add { delta, min, max } };
+        let mut m = ProviderModel::from_permitted(&w, &observer, &frontier, &Assumptions::new(1).with_action(action.clone())).unwrap();
+        match m.apply(&action) {
+            Ok(()) => Ok(m.fact("camp", "x").and_then(Value::as_int).unwrap()),
+            Err(e) => {
+                assert_eq!(m.fact("camp", "x"), Some(&Value::Int(current)), "a refused Add leaves the model as it was");
+                Err(e)
+            }
+        }
+    };
+    let goap_add = |current: i64, delta: i64, min: Option<i64>, max: Option<i64>| -> nexus::Result<i64> {
+        let before = GoapState::from([("x".into(), Value::Int(current))]);
+        let mut state = before.clone();
+        match (Effect::Add { fact: "x".into(), delta, min, max, default: None }).apply(&mut state) {
+            Ok(()) => Ok(state.get("x").and_then(Value::as_int).unwrap()),
+            Err(e) => {
+                assert_eq!(state, before, "a refused Add leaves the state as it was");
+                Err(e)
+            }
+        }
+    };
+    let cases: Vec<(i64, i64, Option<i64>, Option<i64>, std::result::Result<i64, ErrorCode>)> = vec![
+        (5, 2, Some(0), Some(10), Ok(7)),
+        (5, 9, Some(0), Some(10), Ok(10)),
+        (5, -5, Some(0), Some(10), Ok(0)),
+        (5, -6, Some(0), Some(10), Err(ErrorCode::PreconditionFailed)),
+        (5, -6, None, Some(10), Ok(-1)),
+        (5, 1, Some(7), None, Err(ErrorCode::PreconditionFailed)),
+        (5, 1, Some(10), Some(4), Err(ErrorCode::InvalidSchema)),
+        (5, i64::MAX, None, None, Ok(i64::MAX)),
+        (5, i64::MIN, None, None, Ok(i64::MIN + 5)),
+        (-5, i64::MIN, None, None, Ok(i64::MIN)),
+    ];
+    for (current, delta, min, max, expected) in cases {
+        let label = format!("{current} + {delta} within {min:?}..{max:?}");
+        let (g, m) = (goap_add(current, delta, min, max), model_add(current, delta, min, max));
+        match (&g, &m, &expected) {
+            (Ok(a), Ok(b), Ok(want)) => assert_eq!((a, b), (want, want), "{label}"),
+            (Err(a), Err(b), Err(want)) => assert_eq!((a.code, b.code), (*want, *want), "{label}: {a} / {b}"),
+            _ => panic!("{label}: GOAP {g:?}, model {m:?}, expected {expected:?}"),
+        }
+    }
+
+    // On an unknown: GOAP with no default, the model with no assumption, both refuse with the same code.
+    let unknown_goap = (Effect::Add { fact: "x".into(), delta: 1, min: None, max: None, default: None }).apply(&mut GoapState::new()).unwrap_err();
+    let w = MockWorld::new("r1", 1, vec![]);
+    let frontier = w.get_frontier("world").unwrap();
+    let action = ProviderAction { id: "add".into(), subject: "camp".into(), predicate: "x".into(), change: FactChange::Add { delta: 1, min: None, max: None } };
+    let mut m = ProviderModel::from_permitted(&w, &observer, &frontier, &Assumptions::new(1).with_action(action.clone())).unwrap();
+    let unknown_model = m.apply(&action).unwrap_err();
+    assert_eq!((unknown_goap.code, unknown_model.code), (ErrorCode::UnknownReference, ErrorCode::UnknownReference));
+    assert_eq!(m.fact("camp", "x"), None, "the model holds no value after the refusal");
 }
