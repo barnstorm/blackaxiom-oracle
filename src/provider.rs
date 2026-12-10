@@ -122,6 +122,27 @@ impl DecisionProvider for HostCallbackProvider {
         Ok(())
     }
 
+    /// The jobs' contexts and the outcomes seen (spec 19: a checkpoint holds "job contexts" and the "outcome cursor"),
+    /// so a job begun before a checkpoint is advanced after the restore. The callback is the host's code, registered
+    /// again with the provider, and is not part of the state.
+    fn export_state(&self) -> Value {
+        Value::map([
+            ("contexts", Value::List(self.contexts.values().map(DecisionContext::to_value).collect())),
+            ("outcomes_seen", Value::List(self.outcomes_seen.iter().map(|s| s.as_str().into()).collect())),
+        ])
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        if *state == Value::Null {
+            return Ok(());
+        }
+        let list = |k: &str| state.get(k).and_then(Value::as_list).unwrap_or(&[]);
+        let contexts = list("contexts").iter().map(DecisionContext::from_value).collect::<Result<Vec<_>>>()?;
+        self.contexts = contexts.into_iter().map(|c| (c.job_id.clone(), c)).collect();
+        self.outcomes_seen = list("outcomes_seen").iter().filter_map(|v| v.as_str().map(str::to_string)).collect();
+        Ok(())
+    }
+
     fn prepare(&mut self, _tx_id: &str) -> Result<()> {
         self.provisional_backup = Some(self.outcomes_seen.clone());
         Ok(())

@@ -278,3 +278,105 @@ fn the_decision_journal_labels_a_partial_slice_partial_and_a_completed_job_compl
     let page = rt.read_events(nexus::journal::DECISION, 0, None, &only_completed, &Observer::unrestricted("host"), 100).unwrap();
     assert_eq!(page.events.len(), 1);
 }
+
+/// The checkpoint, taken and restored by the host through the contract's `Checkpoint` (NEXUS §6: `checkpoint.export`,
+/// `checkpoint.restore`), carries what reevaluation needs (OR-02.T3: "An unexpected confirmed outcome causes
+/// reevaluation. The runtime does not treat a predicted outcome as confirmed"; GEN-05: restoration causes no lost or
+/// duplicate state change; spec 19: a checkpoint "shall contain ... job status, ... consumed budgets, ... accepted result
+/// IDs, outstanding requests, outcome cursor"; D-26: "Restore retains required jobs, budgets, provider state, and
+/// outcome cursors"). Each restore is into a fresh runtime with the host's provider registered, then everything is
+/// through `submit`, `status`, `query_at` and `read_events`:
+/// 1. Checkpointed after the job ran: the job keeps its `unexpected_outcome` trigger, so `blocked` delivered after the
+///    restore queues a reevaluation (depth 1) and the next advance chooses `take_detour`; the prediction still reads
+///    unconfirmed until then, and the begin operation's receipt is still answered.
+/// 2. Checkpointed after the outcome: it reads confirmed, the queued reevaluation is there (depth 1), the same outcome
+///    id again applies nothing and queues nothing, the journal is the one written before, and the next advance runs the
+///    reevaluation with the id the uninterrupted runtime gives it and chooses `take_detour`.
+/// 3. A second unexpected outcome after that restore creates a job whose id is not already in the job table: the
+///    advance that runs it completes (the old numbering restarting at 1 made it collide and be refused).
+/// 4. The work a job has used survives too: under a budget of 7, a job that used 3 before the checkpoint is given 4
+///    left after the restore, not 7.
+#[test]
+fn the_reevaluation_machinery_survives_a_checkpoint_and_restore() {
+    use nexus::contract::Checkpoint;
+    let trigger = || Value::List(vec![Value::map([("unexpected_outcome", "reached_market".into())])]);
+    let fresh = || {
+        let mut rt = DecisionRuntime::new(31);
+        rt.register_provider(Box::new(navigator())).unwrap();
+        rt
+    };
+    let mut rt = fresh();
+    begin(&mut rt, "op:begin:1", "job:nav:1", "agent.1", 1, vec![("triggers", trigger()), ("priority", Value::Int(10))]);
+    assert_eq!(action(&advance(&mut rt, "op:adv:1", 1)[0]), Some("approach_market"));
+
+    // 1. After the job ran.
+    let ran = Checkpoint::export_checkpoint(&rt).unwrap();
+    let mut restored = fresh();
+    Checkpoint::restore_checkpoint(&mut restored, &ran).unwrap();
+    assert_eq!(Checkpoint::state_hash(&restored), Checkpoint::state_hash(&rt));
+    let job = restored.status("op:begin:1").unwrap();
+    assert_eq!((job.status, oracle(&job, "outcome_confirmed")), (Status::Completed, Some(&Value::Bool(false))), "the prediction is not confirmed");
+    assert_eq!(queue_depth(&restored), 0);
+    let applied = outcome(&mut restored, "op:out:1", "out:1", "job:nav:1", "agent.1", "blocked");
+    assert_eq!(oracle(&applied, "applied"), Some(&Value::Bool(true)));
+    assert_eq!(queue_depth(&restored), 1, "the restored job's trigger queues the reevaluation");
+    let re = advance(&mut restored, "op:adv:2", 2);
+    assert_eq!(re.len(), 1);
+    assert_eq!(action(&re[0]), Some("take_detour"));
+
+    // 2. After the outcome, on the uninterrupted runtime too.
+    outcome(&mut rt, "op:out:1", "out:1", "job:nav:1", "agent.1", "blocked");
+    assert_eq!(queue_depth(&rt), 1);
+    let confirmed = Checkpoint::export_checkpoint(&rt).unwrap();
+    let mut twin = rt.clone();
+    let mut restored = fresh();
+    Checkpoint::restore_checkpoint(&mut restored, &confirmed).unwrap();
+    assert_eq!(oracle(&restored.status("op:begin:1").unwrap(), "outcome_confirmed"), Some(&Value::Bool(true)));
+    assert_eq!(queue_depth(&restored), 1, "the queued reevaluation is kept");
+    assert_eq!(journal(&restored), journal(&rt), "the journal is kept");
+    let again = outcome(&mut restored, "op:out:again", "out:1", "job:nav:1", "agent.1", "blocked");
+    assert_eq!(oracle(&again, "applied"), Some(&Value::Bool(false)), "a repeated outcome id applies nothing after the restore");
+    assert_eq!(queue_depth(&restored), 1);
+    let re = advance(&mut restored, "op:adv:2", 2);
+    let expected = advance(&mut twin, "op:adv:2", 2);
+    assert_eq!(re, expected, "the restored runtime runs the reevaluation as the uninterrupted one does");
+    assert_eq!(action(&re[0]), Some("take_detour"));
+    let first_reeval = re[0].get("job_id").and_then(Value::as_str).unwrap().to_string();
+
+    // 3. A second unexpected outcome after the restore.
+    outcome(&mut restored, "op:out:2", "out:2", "job:nav:1", "agent.1", "blocked");
+    assert_eq!(queue_depth(&restored), 1);
+    let r = restored
+        .submit(&intent("op:adv:3", messages::ADVANCE, Value::map([("tick", Value::Int(3)), ("max_jobs", Value::Int(4)), ("budget", budget())])))
+        .unwrap();
+    assert_eq!((r.status, r.code), (Status::Completed, None), "the second reevaluation's id collides with a restored job: {r:?}");
+    let second = oracle(&r, "results").and_then(Value::as_list).unwrap()[0].get("job_id").and_then(Value::as_str).unwrap().to_string();
+    assert!(second != first_reeval && second != "job:nav:1", "{second}");
+
+    // 4. Work used.
+    let metered = HostCallbackProvider::new("host:metered", &[DecisionStage::Evaluation], |ctx, slice| {
+        let total = slice.limit_for("candidate_evaluation").min(slice.remaining_for("candidate_evaluation").unwrap_or(u64::MAX));
+        let mut r = DecisionResult::completed(ctx, &format!("res:{}", ctx.job_id), ResultKind::Evaluation, Value::Int(slice.remaining_for("candidate_evaluation").map_or(-1, |n| n as i64)));
+        r.status = oracle::protocol::JobStatus::Partial;
+        r.work_used = std::collections::BTreeMap::from([("candidate_evaluation".to_string(), 7 - slice.remaining_for("candidate_evaluation").unwrap_or(7) + total)]);
+        Ok(r)
+    })
+    .unwrap();
+    let with_meter = || {
+        let mut rt = fresh();
+        rt.register_provider(Box::new(metered.clone())).unwrap();
+        rt
+    };
+    let mut rt = with_meter();
+    let mut ctx = DecisionContext::new("job:meter", "agent.9", DecisionStage::Evaluation, 1, 1);
+    ctx.budget = oracle::protocol::WorkBudget::single("candidate_evaluation", 7);
+    rt.submit(&intent("op:meter", messages::BEGIN, Value::map([("provider_id", "host:metered".into()), ("context", ctx.to_value())]))).unwrap();
+    let step = |rt: &mut DecisionRuntime, op: &str| {
+        let r = rt.submit(&intent(op, messages::ADVANCE, Value::map([("job_id", "job:meter".into()), ("budget", Value::map([("candidate_evaluation", Value::Int(3))]))]))).unwrap();
+        oracle(&r, "results").and_then(Value::as_list).unwrap_or_else(|| panic!("{r:?}"))[0].get("proposal").cloned()
+    };
+    assert_eq!(step(&mut rt, "op:meter:1"), Some(Value::Int(7)));
+    let mut restored = with_meter();
+    Checkpoint::restore_checkpoint(&mut restored, &Checkpoint::export_checkpoint(&rt).unwrap()).unwrap();
+    assert_eq!(step(&mut restored, "op:meter:2"), Some(Value::Int(4)), "the job budget left after the restore");
+}

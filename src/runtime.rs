@@ -648,10 +648,8 @@ impl DecisionRuntime {
             }
             self.queue = kept;
 
-            let seq = self.next_auto_seq;
-            self.next_auto_seq += 1;
             let mut new_ctx = orig_ctx.clone();
-            new_ctx.job_id = format!("{}:reeval:{seq}", orig_ctx.job_id);
+            new_ctx.job_id = self.next_job_id(&orig_ctx.job_id, "reeval");
             new_ctx.logical_tick = self.current_tick;
             // Use the active lease epoch if one exists for this subject/stage.
             if let Some(lease) = self.leases.get(&(new_ctx.subject_id.clone(), new_ctx.stage.as_str().to_string())) {
@@ -860,10 +858,8 @@ impl DecisionRuntime {
             results.push(res);
 
             if let Some(every_ticks) = interval {
-                let seq = self.next_auto_seq;
-                self.next_auto_seq += 1;
                 let mut next_ctx = orig_ctx;
-                next_ctx.job_id = format!("{job_id}:interval:{seq}");
+                next_ctx.job_id = self.next_job_id(&job_id, "interval");
                 next_ctx.logical_tick = current_tick.saturating_add(every_ticks);
                 self.queue.push(ScheduledJob {
                     provider_id: orig_provider,
@@ -956,6 +952,14 @@ impl DecisionRuntime {
 
     // ---------------------------------------------------------------- persistence & inspection (D-26, D-34)
 
+    /// The runtime's checkpoint, version 2 (spec 19: "A checkpoint shall contain provider descriptors, job contexts ...,
+    /// job status, continuation state, consumed budgets, private random state, decision epochs, accepted result IDs,
+    /// outstanding requests, outcome cursor, and profile versions"; D-26). The body holds the seed, each provider's
+    /// exported state, the leases, every job (provider, context, status, cancelled, result, priority, triggers, work
+    /// used, failure code), the accepted result ids, the applied outcome ids and the confirmed outcomes, the scheduler
+    /// queue, the live frontiers, the decision journal, the contract receipts (with the payload hash each answers), the
+    /// current tick, the aging rate, the last subject scheduled and the next sequence number for jobs the runtime
+    /// creates. `checksum` is the hash of the body.
     pub fn export_checkpoint(&self) -> Value {
         let prov_states: BTreeMap<String, Value> = self
             .providers
@@ -985,29 +989,131 @@ impl DecisionRuntime {
                     ("status", j.status.as_str().into()),
                     ("cancelled", j.cancelled.into()),
                     ("result", j.result.as_ref().map_or(Value::Null, DecisionResult::to_value)),
+                    ("priority", Value::Int(j.priority)),
+                    ("triggers", Value::List(j.triggers.iter().map(JobTrigger::to_value).collect())),
+                    ("work_used", counts_to_value(&j.work_used)),
+                    ("failure", j.failure.map_or(Value::Null, |c| c.as_str().into())),
                 ])
             })
             .collect();
+        let strs = |set: &BTreeSet<String>| Value::List(set.iter().map(|s| s.as_str().into()).collect());
         let body = Value::map([
-            ("version", 1.into()),
+            ("version", CHECKPOINT_VERSION.into()),
             ("seed", (self.seed as i64).into()),
             ("provider_states", Value::Map(prov_states)),
             ("leases", Value::List(leases_val)),
             ("jobs", Value::List(jobs_val)),
-            ("accepted_result_ids", Value::List(self.accepted_result_ids.iter().map(|s| s.as_str().into()).collect())),
-            ("applied_outcomes", Value::List(self.applied_outcomes.iter().map(|s| s.as_str().into()).collect())),
+            ("accepted_result_ids", strs(&self.accepted_result_ids)),
+            ("applied_outcomes", strs(&self.applied_outcomes)),
+            ("confirmed_outcomes", Value::List(self.confirmed_outcomes.iter().map(ConfirmedOutcome::to_value).collect())),
+            ("queue", Value::List(self.queue.iter().map(ScheduledJob::to_value).collect())),
+            ("live_frontiers", Value::Map(self.live_frontiers.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("traces", Value::List(self.traces.iter().map(DecisionTrace::to_value).collect())),
+            (
+                "receipts",
+                Value::List(
+                    self.nexus_receipts
+                        .iter()
+                        .map(|(op, (hash, r))| Value::map([("operation_id", op.as_str().into()), ("payload_hash", hash.as_str().into()), ("receipt", r.to_value())]))
+                        .collect(),
+                ),
+            ),
+            ("current_tick", Value::Int(self.current_tick)),
+            ("aging_rate", Value::Int(self.aging_rate)),
+            ("last_scheduled_subject", self.last_scheduled_subject.as_deref().map_or(Value::Null, Value::from)),
+            ("next_auto_seq", Value::Int(self.next_auto_seq as i64)),
         ]);
         let checksum = json::hash(&body);
         Value::map([("body", body), ("checksum", checksum.as_str().into())])
     }
 
+    /// Restores a checkpoint of version 2, or of version 1 by an explicit migration (spec 19: "A provider shall support
+    /// explicit state migration or rejection of incompatible checkpoints"): a version 1 body has no queue, triggers,
+    /// priorities, work used, confirmed outcomes, frontiers, journal or receipts, and they restore empty, the clock at
+    /// 0 and the sequence for new jobs past every job id the body holds. Any other version is refused. The whole body
+    /// is read before anything is written, so a malformed one leaves the runtime as it was; then each registered
+    /// provider's state is restored, then the runtime's.
     pub fn restore_checkpoint(&mut self, cp: &Value) -> Result<()> {
         let body = req(cp, "body")?;
         let checksum = req_str(cp, "checksum")?;
         if json::hash(body) != checksum {
             return Err(bad("oracle checkpoint checksum mismatch"));
         }
-        self.seed = req_int(body, "seed")? as u64;
+        let version = req_int(body, "version")?;
+        if version != 1 && version != CHECKPOINT_VERSION {
+            return Err(bad(&format!("oracle checkpoint version {version} is not supported (1 or {CHECKPOINT_VERSION})")));
+        }
+        let list = |k: &str| -> &[Value] { body.get(k).and_then(Value::as_list).unwrap_or(&[]) };
+        let str_set = |k: &str| -> BTreeSet<String> { list(k).iter().filter_map(|x| x.as_str().map(str::to_string)).collect() };
+        let seed = req_int(body, "seed")? as u64;
+        let mut leases = BTreeMap::new();
+        for lv in list("leases") {
+            let l = DecisionLease {
+                subject_id: req_str(lv, "subject_id")?,
+                scope: req_str(lv, "scope")?,
+                provider_id: req_str(lv, "provider_id")?,
+                epoch: req_int(lv, "epoch")? as u64,
+                active: lv.get("active").and_then(Value::as_bool).unwrap_or(false),
+            };
+            leases.insert((l.subject_id.clone(), l.scope.clone()), l);
+        }
+        let mut jobs = BTreeMap::new();
+        for jv in list("jobs") {
+            let ctx = DecisionContext::from_value(req(jv, "context")?)?;
+            let hash = ctx.context_hash();
+            let result = match jv.get("result") {
+                None | Some(Value::Null) => None,
+                Some(rv) => Some(DecisionResult::from_value(rv)?),
+            };
+            let triggers = jv.get("triggers").and_then(Value::as_list).unwrap_or(&[]).iter().map(JobTrigger::from_value).collect::<Result<Vec<_>>>()?;
+            let failure = match jv.get("failure") {
+                None | Some(Value::Null) => None,
+                Some(Value::Str(code)) => Some(ErrorCode::parse(code).ok_or_else(|| bad(&format!("unknown error code {code}")))?),
+                Some(other) => return Err(bad(&format!("a job's failure is an error code, not {other:?}"))),
+            };
+            jobs.insert(
+                ctx.job_id.clone(),
+                JobRecord {
+                    provider_id: req_str(jv, "provider_id")?,
+                    context: ctx,
+                    context_hash: hash,
+                    status: JobStatus::parse(&req_str(jv, "status")?)?,
+                    work_used: counts_from_value(jv.get("work_used"))?,
+                    result,
+                    cancelled: jv.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
+                    priority: jv.get("priority").and_then(Value::as_int).unwrap_or(0),
+                    triggers,
+                    failure,
+                },
+            );
+        }
+        let confirmed_outcomes = list("confirmed_outcomes").iter().map(ConfirmedOutcome::from_value).collect::<Result<Vec<_>>>()?;
+        let queue = list("queue").iter().map(ScheduledJob::from_value).collect::<Result<Vec<_>>>()?;
+        let mut live_frontiers = BTreeMap::new();
+        if let Some(m) = body.get("live_frontiers").and_then(Value::as_map) {
+            for (scope, rev) in m {
+                live_frontiers.insert(scope.clone(), rev.as_str().ok_or_else(|| bad("a live frontier is a revision string"))?.to_string());
+            }
+        }
+        let traces = list("traces").iter().map(DecisionTrace::from_value).collect::<Result<Vec<_>>>()?;
+        let mut receipts = BTreeMap::new();
+        for rv in list("receipts") {
+            receipts.insert(req_str(rv, "operation_id")?, (req_str(rv, "payload_hash")?, nexus::Receipt::from_value(req(rv, "receipt")?)?));
+        }
+        let current_tick = body.get("current_tick").and_then(Value::as_int).unwrap_or(0);
+        let aging_rate = body.get("aging_rate").and_then(Value::as_int).unwrap_or(1);
+        let last_scheduled_subject = body.get("last_scheduled_subject").and_then(Value::as_str).map(str::to_string);
+        let next_auto_seq = match body.get("next_auto_seq").and_then(Value::as_int) {
+            Some(n) if n >= 1 => n as u64,
+            // Version 1: past every sequence number a job id the body holds carries.
+            _ => 1 + jobs
+                .keys()
+                .chain(queue.iter().map(|q| &q.context.job_id))
+                .filter_map(|id| id.rsplit(':').next().and_then(|n| n.parse::<u64>().ok()))
+                .max()
+                .unwrap_or(0),
+        };
+
         if let Some(ps) = body.get("provider_states").and_then(Value::as_map) {
             for (id, st) in ps {
                 if let Some(reg) = self.providers.get_mut(id) {
@@ -1015,56 +1121,34 @@ impl DecisionRuntime {
                 }
             }
         }
-        self.leases.clear();
-        if let Some(ls) = body.get("leases").and_then(Value::as_list) {
-            for lv in ls {
-                let l = DecisionLease {
-                    subject_id: req_str(lv, "subject_id")?,
-                    scope: req_str(lv, "scope")?,
-                    provider_id: req_str(lv, "provider_id")?,
-                    epoch: req_int(lv, "epoch")? as u64,
-                    active: lv.get("active").and_then(Value::as_bool).unwrap_or(false),
-                };
-                self.leases.insert((l.subject_id.clone(), l.scope.clone()), l);
-            }
-        }
-        self.jobs.clear();
-        if let Some(js) = body.get("jobs").and_then(Value::as_list) {
-            for jv in js {
-                let ctx = DecisionContext::from_value(req(jv, "context")?)?;
-                let hash = ctx.context_hash();
-                let res = match jv.get("result") {
-                    None | Some(Value::Null) => None,
-                    Some(rv) => Some(DecisionResult::from_value(rv)?),
-                };
-                self.jobs.insert(
-                    ctx.job_id.clone(),
-                    JobRecord {
-                        provider_id: req_str(jv, "provider_id")?,
-                        context: ctx,
-                        context_hash: hash,
-                        status: JobStatus::parse(&req_str(jv, "status")?)?,
-                        work_used: BTreeMap::new(),
-                        result: res,
-                        cancelled: jv.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
-                        priority: 0,
-                        triggers: Vec::new(),
-                        failure: None,
-                    },
-                );
-            }
-        }
-        self.accepted_result_ids = body
-            .get("accepted_result_ids")
-            .and_then(Value::as_list)
-            .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
-        self.applied_outcomes = body
-            .get("applied_outcomes")
-            .and_then(Value::as_list)
-            .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
-            .unwrap_or_default();
+        self.seed = seed;
+        self.leases = leases;
+        self.jobs = jobs;
+        self.accepted_result_ids = str_set("accepted_result_ids");
+        self.applied_outcomes = str_set("applied_outcomes");
+        self.confirmed_outcomes = confirmed_outcomes;
+        self.queue = queue;
+        self.live_frontiers = live_frontiers;
+        self.traces = traces;
+        self.nexus_receipts = receipts;
+        self.current_tick = current_tick;
+        self.aging_rate = aging_rate;
+        self.last_scheduled_subject = last_scheduled_subject;
+        self.next_auto_seq = next_auto_seq;
+        self.active_tx = None;
         Ok(())
+    }
+
+    /// The next id for a job the runtime creates from `base` (`<base>:<kind>:<n>`), one that is in neither the job table
+    /// nor the queue.
+    fn next_job_id(&mut self, base: &str, kind: &str) -> String {
+        loop {
+            let id = format!("{base}:{kind}:{}", self.next_auto_seq);
+            self.next_auto_seq += 1;
+            if !self.jobs.contains_key(&id) && !self.queue.iter().any(|q| q.context.job_id == id) {
+                return id;
+            }
+        }
     }
 
     /// Read-only inspection snapshot (spec 25, D-34). Never mutates runtime or provider state.
@@ -1100,6 +1184,110 @@ impl DecisionRuntime {
                 .then(a.3.cmp(&b.3))
                 .then(a.4.cmp(&b.4))
         });
+    }
+}
+
+/// The version of `DecisionRuntime::export_checkpoint`'s body.
+pub const CHECKPOINT_VERSION: i64 = 2;
+
+fn counts_to_value(counts: &BTreeMap<String, u64>) -> Value {
+    Value::Map(counts.iter().map(|(k, v)| (k.clone(), Value::Int(*v as i64))).collect())
+}
+
+fn counts_from_value(v: Option<&Value>) -> Result<BTreeMap<String, u64>> {
+    let mut out = BTreeMap::new();
+    if let Some(m) = v.and_then(Value::as_map) {
+        for (k, n) in m {
+            match n {
+                Value::Int(n) if *n >= 0 => {
+                    out.insert(k.clone(), *n as u64);
+                }
+                other => return Err(bad(&format!("work used of {k} is a count, not {other:?}"))),
+            }
+        }
+    }
+    Ok(out)
+}
+
+impl ScheduledJob {
+    /// As data: `{provider_id, context, priority, due_tick, enqueued_tick, triggers}`.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("provider_id", self.provider_id.as_str().into()),
+            ("context", self.context.to_value()),
+            ("priority", Value::Int(self.priority)),
+            ("due_tick", Value::Int(self.due_tick)),
+            ("enqueued_tick", Value::Int(self.enqueued_tick)),
+            ("triggers", Value::List(self.triggers.iter().map(JobTrigger::to_value).collect())),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(ScheduledJob {
+            provider_id: req_str(v, "provider_id")?,
+            context: DecisionContext::from_value(req(v, "context")?)?,
+            priority: req_int(v, "priority")?,
+            due_tick: req_int(v, "due_tick")?,
+            enqueued_tick: req_int(v, "enqueued_tick")?,
+            triggers: v.get("triggers").and_then(Value::as_list).unwrap_or(&[]).iter().map(JobTrigger::from_value).collect::<Result<_>>()?,
+        })
+    }
+}
+
+impl ConfirmedOutcome {
+    /// As data: `{outcome_id, provider_id, subject_id?, job_id?, outcome, tick}`.
+    pub fn to_value(&self) -> Value {
+        let mut m = vec![
+            ("outcome_id", Value::from(self.outcome_id.as_str())),
+            ("provider_id", self.provider_id.as_str().into()),
+            ("outcome", self.outcome.clone()),
+            ("tick", Value::Int(self.tick)),
+        ];
+        if let Some(s) = &self.subject_id {
+            m.push(("subject_id", s.as_str().into()));
+        }
+        if let Some(j) = &self.job_id {
+            m.push(("job_id", j.as_str().into()));
+        }
+        Value::map(m)
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(ConfirmedOutcome {
+            outcome_id: req_str(v, "outcome_id")?,
+            provider_id: req_str(v, "provider_id")?,
+            subject_id: v.get("subject_id").and_then(Value::as_str).map(str::to_string),
+            job_id: v.get("job_id").and_then(Value::as_str).map(str::to_string),
+            outcome: req(v, "outcome")?.clone(),
+            tick: req_int(v, "tick")?,
+        })
+    }
+}
+
+impl DecisionTrace {
+    /// As data: `{job_id, subject_id, provider_id, context_hash, result_id, status, reason_code}`.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("job_id", self.job_id.as_str().into()),
+            ("subject_id", self.subject_id.as_str().into()),
+            ("provider_id", self.provider_id.as_str().into()),
+            ("context_hash", self.context_hash.as_str().into()),
+            ("result_id", self.result_id.as_str().into()),
+            ("status", self.status.as_str().into()),
+            ("reason_code", self.reason_code.as_str().into()),
+        ])
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        Ok(DecisionTrace {
+            job_id: req_str(v, "job_id")?,
+            subject_id: req_str(v, "subject_id")?,
+            provider_id: req_str(v, "provider_id")?,
+            context_hash: req_str(v, "context_hash")?,
+            result_id: req_str(v, "result_id")?,
+            status: JobStatus::parse(&req_str(v, "status")?)?,
+            reason_code: req_str(v, "reason_code")?,
+        })
     }
 }
 
@@ -1310,5 +1498,22 @@ impl nexus::Provider for DecisionRuntime {
         r.status = nexus::Status::Cancelled;
         r.message = reason.into();
         Ok(r.clone())
+    }
+}
+
+/// The runtime's checkpoint through the contract (NEXUS §6: `checkpoint.export`, `checkpoint.restore`, which the
+/// runtime advertises), so that a host or a composition saves and restores it as it does any other part.
+impl nexus::contract::Checkpoint for DecisionRuntime {
+    fn state_hash(&self) -> String {
+        let cp = DecisionRuntime::export_checkpoint(self);
+        cp.get("checksum").and_then(Value::as_str).unwrap_or_default().to_string()
+    }
+
+    fn export_checkpoint(&self) -> Result<Value> {
+        Ok(DecisionRuntime::export_checkpoint(self))
+    }
+
+    fn restore_checkpoint(&mut self, checkpoint: &Value) -> Result<()> {
+        DecisionRuntime::restore_checkpoint(self, checkpoint)
     }
 }
