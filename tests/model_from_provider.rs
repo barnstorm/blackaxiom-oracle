@@ -6,7 +6,7 @@ mod common;
 use common::{fact, MockWorld};
 use nexus::{ErrorCode, Observer, Provider, Value};
 use oracle::algorithms::mcts_search;
-use oracle::model::{Assumptions, FactChange, HypotheticalModel, ProviderAction, ProviderModel};
+use oracle::model::{Assumptions, FactChange, FactPredicate, HypotheticalModel, ProviderAction, ProviderModel};
 
 fn sample_world() -> MockWorld {
     MockWorld::new(
@@ -399,4 +399,115 @@ fn identical_permitted_inputs_and_a_fixed_seed_reproduce_the_selected_result() {
     assert_eq!(world.get_frontier("world").unwrap(), frontier);
     assert_eq!(world.draws.get(), 0);
     assert_eq!(world.queries.get(), 2, "two builds, and nothing read during the searches");
+}
+
+/// A fact as the mock world holds it, with arguments.
+fn fact_with(subject: &str, predicate: &str, arguments: Vec<Value>, value: i64) -> common::VisibleFact {
+    let mut f = fact(subject, predicate, value, "public", 10);
+    f.fact.arguments = arguments;
+    f
+}
+
+/// OR-04.T1: "A caller can evaluate a sequence of hypothetical actions against a model derived from permitted facts."
+/// Derived faithfully: a NEXUS fact is its subject, predicate and arguments, and facts that differ only in their
+/// arguments (a predicate of cardinality many: what the camp holds, per item) are different facts. The world serves
+/// `camp.holds(axe)` = 5, `camp.holds(rope)` = 2 and `camp.holds` = 9 with no arguments: all three are in the model,
+/// each under its own address. An action names the fact it changes by subject, predicate and arguments
+/// (`FactPredicate::with_arguments`): taking an axe changes `holds(axe)` only, and an action whose predicate is a plain
+/// string changes the fact with no arguments only. A sequence of the two is evaluated and undone step by step. An
+/// assumption and an objective can address a fact with arguments too. A page that serves one address twice is refused
+/// `DUPLICATE_CONFLICT`, not one value silently kept.
+#[test]
+fn facts_that_differ_only_in_their_arguments_are_kept_apart_and_an_action_changes_only_the_one_it_names() {
+    let axe = || vec![Value::from("axe")];
+    let rope = || vec![Value::from("rope")];
+    let world = MockWorld::new("r1", 10, vec![fact_with("camp", "holds", axe(), 5), fact_with("camp", "holds", rope(), 2), fact("camp", "holds", 9, "public", 10)]);
+    let observer = Observer::scoped("agent.1", &["public"]);
+    let frontier = world.get_frontier("world").unwrap();
+    let take_axe = ProviderAction {
+        id: "take_axe".into(),
+        subject: "camp".into(),
+        predicate: FactPredicate::with_arguments("holds", axe()),
+        change: FactChange::Add { delta: -1, min: Some(0), max: None },
+    };
+    let stock_up = ProviderAction { id: "stock_up".into(), subject: "camp".into(), predicate: "holds".into(), change: FactChange::Add { delta: 3, min: None, max: None } };
+    let assumptions = Assumptions::new(7)
+        .with_action(take_axe.clone())
+        .with_action(stock_up.clone())
+        .with_unknown_pool_at("camp", "holds", &[Value::from("lamp")], vec![Value::Int(1), Value::Int(2)])
+        .with_objective_at("camp", "holds", &axe());
+    let mut model = ProviderModel::from_permitted(&world, &observer, &frontier, &assumptions).unwrap();
+
+    let held = |m: &ProviderModel| (m.fact_at("camp", "holds", &axe()).cloned(), m.fact_at("camp", "holds", &rope()).cloned(), m.fact("camp", "holds").cloned());
+    assert_eq!(held(&model), (Some(Value::Int(5)), Some(Value::Int(2)), Some(Value::Int(9))), "all three facts are in the model");
+    let facts = model.observe(0).get("facts").and_then(Value::as_map).cloned().unwrap();
+    assert_eq!(facts.len(), 3, "{facts:?}");
+    assert_eq!(facts.get("camp.holds(\"axe\")"), Some(&Value::Int(5)));
+    assert_eq!(facts.get("camp.holds"), Some(&Value::Int(9)));
+    assert_eq!(model.evaluate(0), 5000, "the objective is the fact with arguments");
+    let lamp = model.sampled_unknown_at("camp", "holds", &[Value::from("lamp")]).cloned().expect("an assumption addresses a fact with arguments");
+    assert!(lamp == Value::Int(1) || lamp == Value::Int(2));
+    assert_eq!(model.effective_value_at("camp", "holds", &[Value::from("lamp")]), Some(&lamp));
+
+    let start = model.clone();
+    model.apply(&take_axe).unwrap();
+    assert_eq!(held(&model), (Some(Value::Int(4)), Some(Value::Int(2)), Some(Value::Int(9))), "taking an axe changes holds(axe) only");
+    model.apply(&stock_up).unwrap();
+    assert_eq!(held(&model), (Some(Value::Int(4)), Some(Value::Int(2)), Some(Value::Int(12))), "a plain predicate changes the fact with no arguments only");
+    assert_eq!(model.evaluate(0), 4000);
+    model.undo().unwrap();
+    assert_eq!(held(&model), (Some(Value::Int(4)), Some(Value::Int(2)), Some(Value::Int(9))));
+    model.undo().unwrap();
+    assert_eq!(model, start);
+    for _ in 0..5 {
+        model.apply(&take_axe).unwrap();
+    }
+    assert_eq!(model.apply(&take_axe).unwrap_err().code, ErrorCode::PreconditionFailed, "holds(axe) is at its minimum");
+    assert_eq!(held(&model), (Some(Value::Int(0)), Some(Value::Int(2)), Some(Value::Int(9))));
+
+    // The same address served twice is refused.
+    let twice = MockWorld::new("r1", 10, vec![fact_with("camp", "holds", axe(), 5), fact_with("camp", "holds", axe(), 6)]);
+    let err = ProviderModel::from_permitted(&twice, &observer, &twice.get_frontier("world").unwrap(), &Assumptions::new(7)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::DuplicateConflict, "{err}");
+    assert!(err.message.contains("camp.holds"), "{err}");
+}
+
+/// Spec 15: `undo` gives "Restored prior state when reversible capability is supported", and the model declares
+/// itself reversible. `sample` changes the model (its samples of the declared unknowns and its own stream), so `undo`
+/// after a `sample` restores both: `sampled_unknown`, `effective_value`, the stream and `hash` are as they were before
+/// the sample. Undo takes back the last `apply` or `sample`, in order: apply, sample, undo, undo is the start.
+#[test]
+fn sample_then_undo_restores_the_samples_the_stream_and_the_hash() {
+    let world = sample_world();
+    let observer = Observer::scoped("agent.1", &["public"]);
+    let frontier = world.get_frontier("world").unwrap();
+    let pool: Vec<Value> = (1..=6).map(Value::Int).collect();
+    let buy = ProviderAction { id: "buy".into(), subject: "market".into(), predicate: "grain".into(), change: FactChange::Add { delta: 1, min: None, max: None } };
+    let mut model = ProviderModel::from_permitted(&world, &observer, &frontier, &Assumptions::new(3).with_unknown_pool("vault", "gold", pool).with_action(buy.clone())).unwrap();
+    assert!(model.describe_model().capabilities.reversible);
+    let state = |m: &ProviderModel| (m.sampled_unknown("vault", "gold").cloned(), m.effective_value("vault", "gold").cloned(), m.rng.clone(), m.hash());
+
+    let start = state(&model);
+    let mut changed_value = false;
+    for _ in 0..8 {
+        let before = state(&model);
+        let drawn = model.sample().unwrap();
+        assert_eq!(drawn.get("hypothetical"), Some(&Value::Bool(true)));
+        let after = state(&model);
+        assert_ne!(after.2, before.2, "a sample draws from the model's stream");
+        changed_value |= after.0 != before.0;
+        model.undo().unwrap();
+        assert_eq!(state(&model), before, "undo after sample restores the sample, the value, the stream and the hash");
+    }
+    assert!(changed_value, "some sample changed the value, so the restoration was tested on a real change");
+    assert_eq!(state(&model), start);
+
+    model.apply(&buy).unwrap();
+    model.sample().unwrap();
+    model.undo().unwrap();
+    assert_eq!(model.fact("market", "grain"), Some(&Value::Int(6)), "undo takes back the sample, not the apply");
+    model.undo().unwrap();
+    assert_eq!(state(&model), start);
+    assert_eq!(model.fact("market", "grain"), Some(&Value::Int(5)));
+    assert_eq!(model.undo().unwrap_err().code, ErrorCode::InvalidTransition, "nothing left to undo");
 }

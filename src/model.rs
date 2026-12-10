@@ -319,13 +319,78 @@ pub enum FactChange {
     Add { delta: i64, min: Option<i64>, max: Option<i64> },
 }
 
-/// Typed hypothetical action evaluated inside a `ProviderModel`. Never mutates the live provider.
+/// The address of one fact in a `ProviderModel`: the NEXUS `Fact`'s subject, predicate and arguments. Facts that
+/// differ only in their arguments (a predicate of cardinality many) are different facts (OR-04.T1).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FactKey {
+    pub subject: String,
+    pub predicate: String,
+    pub arguments: Vec<Value>,
+}
+
+impl FactKey {
+    pub fn new(subject: &str, predicate: &str, arguments: &[Value]) -> Self {
+        FactKey { subject: subject.into(), predicate: predicate.into(), arguments: arguments.to_vec() }
+    }
+
+    fn of(fact: &Fact) -> Self {
+        FactKey { subject: fact.subject.clone(), predicate: fact.predicate.clone(), arguments: fact.arguments.clone() }
+    }
+
+    /// `subject.predicate`, and with arguments `subject.predicate(a, b)`, each argument in canonical JSON: the key's
+    /// name in the model's observation and messages.
+    pub fn label(&self) -> String {
+        if self.arguments.is_empty() {
+            format!("{}.{}", self.subject, self.predicate)
+        } else {
+            let args: Vec<String> = self.arguments.iter().map(json::encode).collect();
+            format!("{}.{}({})", self.subject, self.predicate, args.join(", "))
+        }
+    }
+}
+
+/// The predicate a `ProviderAction` changes, with the arguments that pick out one fact among those that share the
+/// subject and predicate. From a string it names the predicate with no arguments, so `predicate: "coin".into()`
+/// addresses the fact it always did.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FactPredicate {
+    pub name: String,
+    pub arguments: Vec<Value>,
+}
+
+impl FactPredicate {
+    pub fn with_arguments(name: &str, arguments: Vec<Value>) -> Self {
+        FactPredicate { name: name.into(), arguments }
+    }
+}
+
+impl From<&str> for FactPredicate {
+    fn from(name: &str) -> Self {
+        FactPredicate { name: name.into(), arguments: Vec::new() }
+    }
+}
+
+impl From<String> for FactPredicate {
+    fn from(name: String) -> Self {
+        FactPredicate { name, arguments: Vec::new() }
+    }
+}
+
+/// Typed hypothetical action evaluated inside a `ProviderModel`: it changes the one fact its subject and predicate
+/// (with the predicate's arguments) address. Never mutates the live provider.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProviderAction {
     pub id: String,
     pub subject: String,
-    pub predicate: String,
+    pub predicate: FactPredicate,
     pub change: FactChange,
+}
+
+impl ProviderAction {
+    /// The address of the fact the action changes.
+    pub fn key(&self) -> FactKey {
+        FactKey { subject: self.subject.clone(), predicate: self.predicate.name.clone(), arguments: self.predicate.arguments.clone() }
+    }
 }
 
 /// Declared assumptions for constructing a `ProviderModel` from permitted provider facts (spec 15, 15.1, OR-04).
@@ -341,12 +406,12 @@ pub struct Assumptions {
     pub subject_filter: Option<String>,
     /// Optional predicate filter for `SharedQuery::Facts`.
     pub predicate_filter: Option<String>,
-    /// Candidate value pools for unknown/absent facts: `(subject, predicate) -> Vec<Value>`.
-    pub unknown_pools: BTreeMap<(String, String), Vec<Value>>,
+    /// Candidate value pools for unknown/absent facts, by the fact's address.
+    pub unknown_pools: BTreeMap<FactKey, Vec<Value>>,
     /// Permitted hypothetical actions that can be enumerated and applied in the model.
     pub actions: Vec<ProviderAction>,
-    /// Optional objective fact `(subject, predicate)` evaluated as fixed-point integer score.
-    pub objective_fact: Option<(String, String)>,
+    /// Optional objective fact evaluated as fixed-point integer score.
+    pub objective_fact: Option<FactKey>,
     /// Optional step horizon after which the model is terminal.
     pub max_steps: Option<u64>,
 }
@@ -376,8 +441,13 @@ impl Assumptions {
         self
     }
 
-    pub fn with_unknown_pool(mut self, subject: &str, predicate: &str, pool: Vec<Value>) -> Self {
-        self.unknown_pools.insert((subject.into(), predicate.into()), pool);
+    pub fn with_unknown_pool(self, subject: &str, predicate: &str, pool: Vec<Value>) -> Self {
+        self.with_unknown_pool_at(subject, predicate, &[], pool)
+    }
+
+    /// A pool for the fact with these arguments.
+    pub fn with_unknown_pool_at(mut self, subject: &str, predicate: &str, arguments: &[Value], pool: Vec<Value>) -> Self {
+        self.unknown_pools.insert(FactKey::new(subject, predicate, arguments), pool);
         self
     }
 
@@ -386,8 +456,13 @@ impl Assumptions {
         self
     }
 
-    pub fn with_objective(mut self, subject: &str, predicate: &str) -> Self {
-        self.objective_fact = Some((subject.into(), predicate.into()));
+    pub fn with_objective(self, subject: &str, predicate: &str) -> Self {
+        self.with_objective_at(subject, predicate, &[])
+    }
+
+    /// The objective is the fact with these arguments.
+    pub fn with_objective_at(mut self, subject: &str, predicate: &str, arguments: &[Value]) -> Self {
+        self.objective_fact = Some(FactKey::new(subject, predicate, arguments));
         self
     }
 
@@ -408,20 +483,32 @@ pub struct ProviderModel {
     source_frontier: Frontier,
     frontier_scope: String,
     observer_id: String,
-    facts: BTreeMap<(String, String), Value>,
-    sampled_unknowns: BTreeMap<(String, String), Value>,
-    unknown_pools: BTreeMap<(String, String), Vec<Value>>,
+    facts: BTreeMap<FactKey, Value>,
+    sampled_unknowns: BTreeMap<FactKey, Value>,
+    unknown_pools: BTreeMap<FactKey, Vec<Value>>,
     actions: Vec<ProviderAction>,
-    objective_fact: Option<(String, String)>,
+    objective_fact: Option<FactKey>,
     max_steps: Option<u64>,
     steps: u64,
     pub rng: BranchRng,
-    history: Vec<(BTreeMap<(String, String), Value>, u64)>,
+    history: Vec<ModelSnapshot>,
     released: bool,
+}
+
+/// What `undo` restores: the model's state before one `apply` or `sample` (spec 15: `undo` gives "Restored prior
+/// state"), its stream included.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelSnapshot {
+    facts: BTreeMap<FactKey, Value>,
+    sampled_unknowns: BTreeMap<FactKey, Value>,
+    steps: u64,
+    rng: BranchRng,
 }
 
 impl ProviderModel {
     /// Builds a hypothetical model from permitted facts via `SharedQuery::Facts` at `frontier` for `observer` (OR-04).
+    /// Each fact is kept under its whole address, arguments included; a page that serves one address twice is refused
+    /// with `DuplicateConflict` rather than one value silently kept (spec 9: "Do not silently combine facts").
     pub fn from_permitted(
         provider: &dyn Provider,
         observer: &Observer,
@@ -436,7 +523,10 @@ impl ProviderModel {
         let mut facts = BTreeMap::new();
         for item in &page.items {
             let fact = Fact::from_value(item)?;
-            facts.insert((fact.subject, fact.predicate), fact.value);
+            let key = FactKey::of(&fact);
+            if facts.insert(key.clone(), fact.value).is_some() {
+                return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("the provider served {} twice at one frontier", key.label())));
+            }
         }
 
         let mut rng = BranchRng::seeded(assumptions.seed, "provider_root");
@@ -453,13 +543,12 @@ impl ProviderModel {
         }
 
         // The objective is evaluated from an observed value or an assumption, never from an implicit zero (OR-04.T2).
-        if let Some((s, p)) = &assumptions.objective_fact {
-            let key = (s.clone(), p.clone());
-            let observed = matches!(facts.get(&key), Some(v) if *v != Value::Unknown);
-            if !observed && !sampled_unknowns.contains_key(&key) {
+        if let Some(key) = &assumptions.objective_fact {
+            let observed = matches!(facts.get(key), Some(v) if *v != Value::Unknown);
+            if !observed && !sampled_unknowns.contains_key(key) {
                 return Err(NexusError::new(
                     ErrorCode::UnknownReference,
-                    format!("the objective {s}.{p} is neither observed by {} nor covered by an assumption", observer.id),
+                    format!("the objective {} is neither observed by {} nor covered by an assumption", key.label(), observer.id),
                 ));
             }
         }
@@ -511,22 +600,43 @@ impl ProviderModel {
         Ok(current != self.source_frontier)
     }
 
-    /// Reads an observed permitted fact (strictly `None` for restricted or absent facts).
+    /// Reads an observed permitted fact with no arguments (strictly `None` for restricted or absent facts).
     pub fn fact(&self, subject: &str, predicate: &str) -> Option<&Value> {
-        self.facts.get(&(subject.into(), predicate.into()))
+        self.fact_at(subject, predicate, &[])
+    }
+
+    /// Reads the observed permitted fact with these arguments.
+    pub fn fact_at(&self, subject: &str, predicate: &str, arguments: &[Value]) -> Option<&Value> {
+        self.facts.get(&FactKey::new(subject, predicate, arguments))
     }
 
     /// Reads a hypothetically sampled unknown drawn from `Assumptions::unknown_pools` (spec 15.1).
     pub fn sampled_unknown(&self, subject: &str, predicate: &str) -> Option<&Value> {
-        self.sampled_unknowns.get(&(subject.into(), predicate.into()))
+        self.sampled_unknown_at(subject, predicate, &[])
+    }
+
+    pub fn sampled_unknown_at(&self, subject: &str, predicate: &str, arguments: &[Value]) -> Option<&Value> {
+        self.sampled_unknowns.get(&FactKey::new(subject, predicate, arguments))
     }
 
     /// Returns the observed permitted fact if known, otherwise the hypothetically sampled unknown.
     pub fn effective_value(&self, subject: &str, predicate: &str) -> Option<&Value> {
-        match self.fact(subject, predicate) {
-            Some(Value::Unknown) | None => self.sampled_unknown(subject, predicate),
+        self.effective_value_at(subject, predicate, &[])
+    }
+
+    pub fn effective_value_at(&self, subject: &str, predicate: &str, arguments: &[Value]) -> Option<&Value> {
+        self.effective(&FactKey::new(subject, predicate, arguments))
+    }
+
+    fn effective(&self, key: &FactKey) -> Option<&Value> {
+        match self.facts.get(key) {
+            Some(Value::Unknown) | None => self.sampled_unknowns.get(key),
             Some(v) => Some(v),
         }
+    }
+
+    fn snapshot(&self) -> ModelSnapshot {
+        ModelSnapshot { facts: self.facts.clone(), sampled_unknowns: self.sampled_unknowns.clone(), steps: self.steps, rng: self.rng.clone() }
     }
 
     pub fn is_released(&self) -> bool {
@@ -580,50 +690,47 @@ impl HypotheticalModel for ProviderModel {
         if self.released {
             return Err(NexusError::new(ErrorCode::InvalidTransition, "hypothetical model has been released"));
         }
-        let key = (action.subject.clone(), action.predicate.clone());
+        let key = action.key();
         let next_val = match &action.change {
             FactChange::Set(v) => v.clone(),
             FactChange::Add { delta, min, max } => {
                 // Spec 15.1, OR-04.T2: "Unknown facts use explicit assumptions or sampling." The Add starts from
                 // the observed value or, for an unknown, from its sample; with neither there is no value to start
                 // from, and no implicit zero is assumed.
-                let cur = match self.effective_value(&action.subject, &action.predicate) {
+                let cur = match self.effective(&key) {
                     None | Some(Value::Unknown) => {
                         return Err(NexusError::new(
                             ErrorCode::UnknownReference,
-                            format!(
-                                "action {} adds to {}.{}, which is neither observed nor covered by an assumption",
-                                action.id, action.subject, action.predicate
-                            ),
+                            format!("action {} adds to {}, which is neither observed nor covered by an assumption", action.id, key.label()),
                         ));
                     }
                     Some(Value::Int(i)) => *i,
                     Some(other) => {
                         return Err(NexusError::new(
                             ErrorCode::InvalidSchema,
-                            format!("action {} expects integer fact {}.{}, found {other:?}", action.id, action.subject, action.predicate),
+                            format!("action {} expects integer fact {}, found {other:?}", action.id, key.label()),
                         ));
                     }
                 };
-                let next = add_within_limits(cur, *delta, *min, *max).map_err(|e| {
-                    NexusError::new(e.code, format!("action {} on {}.{}: {}", action.id, action.subject, action.predicate, e.message))
-                })?;
+                let next = add_within_limits(cur, *delta, *min, *max)
+                    .map_err(|e| NexusError::new(e.code, format!("action {} on {}: {}", action.id, key.label(), e.message)))?;
                 Value::Int(next)
             }
         };
-        self.history.push((self.facts.clone(), self.steps));
+        self.history.push(self.snapshot());
         self.facts.insert(key, next_val);
         self.steps += 1;
         Ok(())
     }
 
+    /// Undoes the last `apply` or `sample`: the facts, the samples, the step count and the model's stream are as they
+    /// were before it (spec 15: `undo` gives "Restored prior state").
     fn undo(&mut self) -> Result<()> {
-        let (prev_facts, prev_steps) = self
-            .history
-            .pop()
-            .ok_or_else(|| NexusError::new(ErrorCode::InvalidTransition, "nothing to undo"))?;
-        self.facts = prev_facts;
-        self.steps = prev_steps;
+        let prev = self.history.pop().ok_or_else(|| NexusError::new(ErrorCode::InvalidTransition, "nothing to undo"))?;
+        self.facts = prev.facts;
+        self.sampled_unknowns = prev.sampled_unknowns;
+        self.steps = prev.steps;
+        self.rng = prev.rng;
         Ok(())
     }
 
@@ -631,6 +738,7 @@ impl HypotheticalModel for ProviderModel {
         if self.released {
             return Err(NexusError::new(ErrorCode::InvalidTransition, "hypothetical model has been released"));
         }
+        self.history.push(self.snapshot());
         let mut drawn = BTreeMap::new();
         for (key, pool) in &self.unknown_pools {
             let is_unknown = match self.facts.get(key) {
@@ -641,7 +749,7 @@ impl HypotheticalModel for ProviderModel {
                 let idx = self.rng.below(pool.len() as u64) as usize;
                 let val = pool[idx].clone();
                 self.sampled_unknowns.insert(key.clone(), val.clone());
-                drawn.insert(format!("{}.{}", key.0, key.1), val);
+                drawn.insert(key.label(), val);
             }
         }
         Ok(Value::map([("hypothetical", true.into()), ("sampled", Value::Map(drawn))]))
@@ -651,12 +759,12 @@ impl HypotheticalModel for ProviderModel {
         let facts_map: BTreeMap<String, Value> = self
             .facts
             .iter()
-            .map(|((s, p), v)| (format!("{s}.{p}"), v.clone()))
+            .map(|(k, v)| (k.label(), v.clone()))
             .collect();
         let unknowns_map: BTreeMap<String, Value> = self
             .sampled_unknowns
             .iter()
-            .map(|((s, p), v)| (format!("{s}.{p}"), v.clone()))
+            .map(|(k, v)| (k.label(), v.clone()))
             .collect();
         Value::map([
             ("version", self.version.as_str().into()),
@@ -677,8 +785,8 @@ impl HypotheticalModel for ProviderModel {
     }
 
     fn evaluate(&self, _perspective: usize) -> i64 {
-        if let Some((s, p)) = &self.objective_fact {
-            return self.effective_value(s, p).and_then(Value::as_int).unwrap_or(0).saturating_mul(1000);
+        if let Some(key) = &self.objective_fact {
+            return self.effective(key).and_then(Value::as_int).unwrap_or(0).saturating_mul(1000);
         }
         self.facts
             .values()
