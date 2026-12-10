@@ -452,13 +452,55 @@ fn bounded_problem(rng: &mut BranchRng) -> Problem {
     Problem { initial, goal, actions }
 }
 
-/// One problem against the reference: same cost when a plan exists, same disposition when none does.
-fn compare(problem: &Problem, label: &str, disagreements: &mut Vec<String>) {
+/// What the comparison over the generated problems covered: problems whose returned plan takes a zero-cost action,
+/// and problems whose returned plan takes an action whose effects meet two or more goal conditions at once.
+#[derive(Default)]
+struct Coverage {
+    solved: usize,
+    infeasible: usize,
+    zero_cost_in_plan: usize,
+    wide_in_plan: usize,
+}
+
+/// One problem against the reference: same cost when a plan exists, same disposition when none does. A returned
+/// plan is also replayed under the reference's own reading of the actions: each step applicable where it is taken,
+/// the goal holding at the end, and the costs summing to the cost reported.
+fn compare(problem: &Problem, label: &str, disagreements: &mut Vec<String>, coverage: &mut Coverage) {
     let reference = reference_min_cost(&problem.initial, &problem.goal, &problem.actions);
     let got = plan_goap(problem.initial.clone(), problem.goal.clone(), problem.actions.clone(), 10_000).unwrap();
     let agrees = match (&reference, &got) {
-        (Some(cost), GoapOutcome::Solved { cost: found, .. }) => cost == found,
-        (None, GoapOutcome::ProvenInfeasible { .. }) => true,
+        (Some(cost), GoapOutcome::Solved { cost: found, plan, .. }) => {
+            coverage.solved += 1;
+            let mut state = problem.initial.clone();
+            let mut sum = 0;
+            let mut legal = true;
+            for id in plan {
+                let a = problem.actions.iter().find(|a| &a.id == id).unwrap();
+                legal &= a.preconditions.iter().all(|c| matches!(c, Condition::Is(k, v) if state.get(k) == Some(v)));
+                for e in &a.effects {
+                    if let Effect::Set(k, v) = e {
+                        state.insert(k.clone(), v.clone());
+                    }
+                }
+                sum += a.cost;
+            }
+            legal &= problem.goal.iter().all(|(k, v)| state.get(k) == Some(v));
+            let plan_actions: Vec<&GoapAction> = plan.iter().map(|id| problem.actions.iter().find(|a| &a.id == id).unwrap()).collect();
+            if plan_actions.iter().any(|a| a.cost == 0) {
+                coverage.zero_cost_in_plan += 1;
+            }
+            let meets = |a: &GoapAction| {
+                a.effects.iter().filter(|e| matches!(e, Effect::Set(k, v) if problem.goal.get(k) == Some(v))).count()
+            };
+            if plan_actions.iter().any(|a| meets(a) >= 2) {
+                coverage.wide_in_plan += 1;
+            }
+            cost == found && legal && sum == *found
+        }
+        (None, GoapOutcome::ProvenInfeasible { .. }) => {
+            coverage.infeasible += 1;
+            true
+        }
         _ => false,
     };
     if !agrees {
@@ -491,16 +533,281 @@ fn or01_t3_goap_minimum_cost_against_reference_search() {
     };
 
     let mut disagreements = Vec::new();
-    compare(&hand_written, "the hand-written case", &mut disagreements);
+    let mut coverage = Coverage::default();
+    compare(&hand_written, "the hand-written case", &mut disagreements, &mut coverage);
+    assert_eq!(
+        plan_goap(hand_written.initial.clone(), hand_written.goal.clone(), hand_written.actions.clone(), 100).unwrap(),
+        GoapOutcome::Solved { plan: vec!["setup".into(), "triple".into()], cost: 2, expansions: 3 }
+    );
     for seed in 0..1000u64 {
         let problem = bounded_problem(&mut BranchRng::seeded(seed, "or01_t3"));
-        compare(&problem, &format!("seed {seed}"), &mut disagreements);
+        compare(&problem, &format!("seed {seed}"), &mut disagreements, &mut coverage);
     }
     assert!(
         disagreements.is_empty(),
-        "{} problem(s) disagree with the reference search (first {} shown):\n{}",
+        "{} problem(s) disagree with the reference search (first {} shown):
+{}",
         disagreements.len(),
         disagreements.len().min(12),
-        disagreements.iter().take(12).cloned().collect::<Vec<_>>().join("\n")
+        disagreements.iter().take(12).cloned().collect::<Vec<_>>().join("
+")
     );
+    // The bounded cases include what the criterion names, in the plans found and not only in the problems.
+    assert!(coverage.solved >= 500 && coverage.infeasible >= 20, "solved {}, infeasible {}", coverage.solved, coverage.infeasible);
+    assert!(coverage.zero_cost_in_plan >= 100, "plans with a zero-cost action: {}", coverage.zero_cost_in_plan);
+    assert!(coverage.wide_in_plan >= 100, "plans with an action meeting several goal conditions: {}", coverage.wide_in_plan);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// OR-01.T3 in the typed mode: thresholds, relations, arithmetic effects and unknown values (spec 16.1)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// A typed problem for the reference comparison.
+struct TypedProblem {
+    initial: GoapState,
+    goal: Vec<Condition>,
+    actions: Vec<GoapAction>,
+}
+
+/// The defined behaviour, read again from the documentation of `Condition`, `Effect` and `GoapAction` and written
+/// here without calling the library's `holds`, `applicable` or `apply`: a comparison on an absent or non-integer fact
+/// is false; an `Add` starts from the integer held or from zero, adds with saturation at the type's bounds, then is
+/// held to its declared minimum and maximum (the maximum winning); `requires_present` asks every fact the action
+/// compares or adds to for an integer.
+mod typed_reference {
+    use super::*;
+
+    fn int(s: &GoapState, f: &str) -> Option<i64> {
+        match s.get(f) {
+            Some(Value::Int(n)) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn holds(c: &Condition, s: &GoapState) -> bool {
+        match c {
+            Condition::Is(f, v) => s.get(f) == Some(v),
+            Condition::AtLeast(f, k) => int(s, f).map_or(false, |n| n >= *k),
+            Condition::AtMost(f, k) => int(s, f).map_or(false, |n| n <= *k),
+            Condition::Compare(l, op, r) => match (int(s, l), int(s, r)) {
+                (Some(a), Some(b)) => match op {
+                    CompareOp::Less => a < b,
+                    CompareOp::LessOrEqual => a <= b,
+                    CompareOp::Greater => a > b,
+                    CompareOp::GreaterOrEqual => a >= b,
+                    CompareOp::Equal => a == b,
+                    CompareOp::NotEqual => a != b,
+                },
+                _ => false,
+            },
+        }
+    }
+
+    pub fn applicable(a: &GoapAction, s: &GoapState) -> bool {
+        if !a.preconditions.iter().all(|c| holds(c, s)) {
+            return false;
+        }
+        if a.requires_present {
+            let mut named: Vec<&String> = Vec::new();
+            for c in &a.preconditions {
+                match c {
+                    Condition::AtLeast(f, _) | Condition::AtMost(f, _) => named.push(f),
+                    Condition::Compare(l, _, r) => named.extend([l, r]),
+                    Condition::Is(..) => {}
+                }
+            }
+            for e in &a.effects {
+                if let Effect::Add { fact, .. } = e {
+                    named.push(fact);
+                }
+            }
+            return named.iter().all(|f| int(s, f).is_some());
+        }
+        true
+    }
+
+    pub fn apply(a: &GoapAction, s: &GoapState) -> GoapState {
+        let mut next = s.clone();
+        for e in &a.effects {
+            match e {
+                Effect::Set(f, v) => {
+                    next.insert(f.clone(), v.clone());
+                }
+                Effect::Add { fact, delta, min, max } => {
+                    let base = int(&next, fact).unwrap_or(0);
+                    let mut n = base.checked_add(*delta).unwrap_or(if *delta > 0 { i64::MAX } else { i64::MIN });
+                    if let Some(lo) = min {
+                        n = n.max(*lo);
+                    }
+                    if let Some(hi) = max {
+                        n = n.min(*hi);
+                    }
+                    next.insert(fact.clone(), Value::Int(n));
+                }
+            }
+        }
+        next
+    }
+
+    /// Dijkstra over every reachable state: the least cost of a state that meets every goal condition.
+    pub fn min_cost(p: &TypedProblem) -> Option<i64> {
+        let mut best: BTreeMap<GoapState, i64> = BTreeMap::from([(p.initial.clone(), 0)]);
+        let mut open: BTreeSet<(i64, GoapState)> = BTreeSet::from([(0, p.initial.clone())]);
+        while let Some((cost, state)) = open.pop_first() {
+            if best.get(&state) != Some(&cost) {
+                continue;
+            }
+            if p.goal.iter().all(|c| holds(c, &state)) {
+                return Some(cost);
+            }
+            for a in &p.actions {
+                if applicable(a, &state) {
+                    let next = apply(a, &state);
+                    let c = cost + a.cost;
+                    if best.get(&next).map_or(true, |b| c < *b) {
+                        best.insert(next.clone(), c);
+                        open.insert((c, next));
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+/// A bounded typed problem: three integer facts with values in [0, 4], each absent from the initial state one time in
+/// five (an unknown value); a goal of one to three conditions drawn from `AtLeast`, `AtMost`, `Compare` with any of
+/// the six relations and `Is`; two to six actions of cost 0 to 3 with up to two such preconditions, one to three
+/// effects (an `Add` of -2 to 2 held to [0, 4], or a `Set`), `requires_present` one time in four. One action is made
+/// wide: it sets every fact named by a threshold or equality goal condition to a value that meets it.
+fn typed_problem(rng: &mut BranchRng) -> TypedProblem {
+    let facts = ["a", "b", "c"];
+    let pick = |rng: &mut BranchRng| facts[rng.below(3) as usize].to_string();
+    let mut initial = GoapState::new();
+    for f in facts {
+        if rng.below(5) != 0 {
+            initial.insert(f.to_string(), Value::Int(rng.below(5) as i64));
+        }
+    }
+    let ops = [CompareOp::Less, CompareOp::LessOrEqual, CompareOp::Greater, CompareOp::GreaterOrEqual, CompareOp::Equal, CompareOp::NotEqual];
+    let condition = |rng: &mut BranchRng| match rng.below(4) {
+        0 => Condition::AtLeast(pick(rng), rng.below(5) as i64),
+        1 => Condition::AtMost(pick(rng), rng.below(5) as i64),
+        2 => Condition::Compare(pick(rng), ops[rng.below(6) as usize], pick(rng)),
+        _ => Condition::Is(pick(rng), Value::Int(rng.below(5) as i64)),
+    };
+    let goal: Vec<Condition> = (0..1 + rng.below(3)).map(|_| condition(rng)).collect();
+    let n_actions = 2 + rng.below(5) as usize;
+    let mut actions: Vec<GoapAction> = (0..n_actions)
+        .map(|i| GoapAction {
+            id: format!("act{i}"),
+            cost: rng.below(4) as i64,
+            preconditions: (0..rng.below(3)).map(|_| condition(rng)).collect(),
+            effects: (0..1 + rng.below(3))
+                .map(|_| {
+                    if rng.below(3) == 0 {
+                        Effect::Set(pick(rng), Value::Int(rng.below(5) as i64))
+                    } else {
+                        Effect::Add { fact: pick(rng), delta: rng.below(5) as i64 - 2, min: Some(0), max: Some(4) }
+                    }
+                })
+                .collect(),
+            requires_present: rng.below(4) == 0,
+        })
+        .collect();
+    let wide = rng.below(n_actions as u64) as usize;
+    for c in &goal {
+        let set = match c {
+            Condition::AtLeast(f, k) => Some((f.clone(), (*k).min(4))),
+            Condition::AtMost(f, k) => Some((f.clone(), (*k).max(0))),
+            Condition::Is(f, Value::Int(k)) => Some((f.clone(), *k)),
+            _ => None,
+        };
+        if let Some((f, k)) = set {
+            actions[wide].effects.push(Effect::Set(f, Value::Int(k)));
+        }
+    }
+    TypedProblem { initial, goal, actions }
+}
+
+/// OR-01.T3's second sentence in the typed mode (spec 16.1: "GOAP shall support nonnegative action costs and bounded
+/// search with an admissible heuristic when optimality is requested"): on 1000 seeded typed problems `plan_goap`
+/// gives the reference's least cost, or proves infeasibility where the reference finds no plan; each returned plan
+/// replays under the reference's reading (each step applicable, the goal met at the end, the costs summing to the
+/// cost reported). The problems include unknown values, `requires_present`, zero-cost actions and actions whose
+/// effects meet several goal conditions, and the plans found use them: the counts are asserted.
+#[test]
+fn or01_t3_typed_goap_minimum_cost_against_reference_search() {
+    // The hand-written case in the typed form: three thresholds; `setup` (cost 1) raises `ready`, `triple` (cost 1,
+    // needs ready at least 1) raises all three, `direct` (cost 3) raises all three at once. The least cost is 2 by
+    // [setup, triple]; a heuristic that counts unmet goal conditions pops `direct` first and returns cost 3.
+    let at_least_one = |f: &str| Condition::AtLeast(f.into(), 1);
+    let raise = |f: &str| Effect::Add { fact: f.into(), delta: 1, min: Some(0), max: Some(1) };
+    let hand = TypedProblem {
+        initial: ["a", "b", "c", "ready"].iter().map(|f| (f.to_string(), Value::Int(0))).collect(),
+        goal: vec![at_least_one("a"), at_least_one("b"), at_least_one("c")],
+        actions: vec![
+            GoapAction { id: "setup".into(), cost: 1, effects: vec![raise("ready")], ..Default::default() },
+            GoapAction { id: "triple".into(), cost: 1, preconditions: vec![at_least_one("ready")], effects: vec![raise("a"), raise("b"), raise("c")], ..Default::default() },
+            GoapAction { id: "direct".into(), cost: 3, effects: vec![raise("a"), raise("b"), raise("c")], ..Default::default() },
+        ],
+    };
+    assert_eq!(typed_reference::min_cost(&hand), Some(2));
+    assert!(
+        matches!(plan_goap(hand.initial.clone(), hand.goal.clone(), hand.actions.clone(), 100).unwrap(), GoapOutcome::Solved { ref plan, cost: 2, .. } if plan == &["setup", "triple"]),
+        "the typed hand-written case"
+    );
+
+    let mut disagreements = Vec::new();
+    let (mut solved, mut infeasible, mut zero_cost, mut wide, mut with_unknown) = (0, 0, 0, 0, 0);
+    for seed in 0..1000u64 {
+        let p = typed_problem(&mut BranchRng::seeded(seed, "or01_t3_typed"));
+        let reference = typed_reference::min_cost(&p);
+        let got = plan_goap(p.initial.clone(), p.goal.clone(), p.actions.clone(), 100_000).unwrap();
+        let ok = match (&reference, &got) {
+            (Some(cost), GoapOutcome::Solved { plan, cost: found, .. }) => {
+                solved += 1;
+                let steps: Vec<&GoapAction> = plan.iter().map(|id| p.actions.iter().find(|a| &a.id == id).unwrap()).collect();
+                let mut state = p.initial.clone();
+                let mut legal = true;
+                for a in &steps {
+                    legal &= typed_reference::applicable(a, &state);
+                    state = typed_reference::apply(a, &state);
+                }
+                legal &= p.goal.iter().all(|c| typed_reference::holds(c, &state));
+                if steps.iter().any(|a| a.cost == 0) {
+                    zero_cost += 1;
+                }
+                // The goal conditions an action's assignments meet by themselves.
+                let meets = |a: &GoapAction| {
+                    p.goal
+                        .iter()
+                        .filter(|c| !matches!(c, Condition::Compare(..)))
+                        .filter(|c| a.effects.iter().any(|e| matches!(e, Effect::Set(f, v) if typed_reference::holds(c, &GoapState::from([(f.clone(), v.clone())])))))
+                        .count()
+                };
+                if steps.iter().any(|a| meets(a) >= 2) {
+                    wide += 1;
+                }
+                if p.initial.len() < 3 && !plan.is_empty() {
+                    with_unknown += 1;
+                }
+                legal && cost == found && steps.iter().map(|a| a.cost).sum::<i64>() == *found
+            }
+            (None, GoapOutcome::ProvenInfeasible { .. }) => {
+                infeasible += 1;
+                true
+            }
+            _ => false,
+        };
+        if !ok {
+            disagreements.push(format!("seed {seed}: reference {reference:?}, plan_goap {got:?}"));
+        }
+    }
+    assert!(disagreements.is_empty(), "{} disagree (first shown):\n{}", disagreements.len(), disagreements.iter().take(8).cloned().collect::<Vec<_>>().join("\n"));
+    assert!(solved >= 300 && infeasible >= 50, "solved {solved}, infeasible {infeasible}");
+    assert!(zero_cost >= 50, "plans with a zero-cost action: {zero_cost}");
+    assert!(wide >= 50, "plans with an action meeting several goal conditions: {wide}");
+    assert!(with_unknown >= 50, "plans from a state with an unknown value: {with_unknown}");
+}
+
