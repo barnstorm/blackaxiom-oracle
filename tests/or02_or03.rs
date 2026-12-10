@@ -58,6 +58,72 @@ fn a_decision_fixture_evaluates_two_actions_with_different_outcome_distributions
     assert_ne!(play_ten.score, play_two.score);
 }
 
+/// OR-02.T1, in one fixture (spec 16: Monte Carlo tree search gives "Candidate estimates and visit statistics").
+/// One decision with two actions: the opponent has led a 5, player 0 holds [10, 2] and the opponent [2, 7]. Player
+/// 0 answers with one card; the opponent then leads one of its two at random (the search's playout), player 0
+/// plays the card left and the opponent the last. Read from the model itself, answering 10 ends at 15000 or 6000
+/// (the 2 ties the opponent's 2, or loses to its 7), answering 2 at 5000 or 10000: two actions, two different
+/// outcome distributions. `mcts_estimates` evaluates both in the one search: an equal share of the rollouts each,
+/// each action's observed outcomes exactly the two its distribution holds, its mean their mean, and the
+/// best action the one `mcts_search` selects. The model is unchanged.
+#[test]
+fn one_fixture_evaluates_two_actions_and_reports_each_ones_outcome_distribution() {
+    let fixture = || {
+        let mut m = CardGameModel::new(7, vec![10, 2], vec![2, 7], vec![]);
+        m.table_card = Some(5);
+        m
+    };
+    // Ground truth from the model: answer, then each opponent lead, then the forced cards.
+    let distribution = |answer: i64| -> BTreeSet<i64> {
+        let other_mine = if answer == 10 { 2 } else { 10 };
+        [2i64, 7]
+            .iter()
+            .map(|&lead| {
+                let mut b = fixture().fork("truth");
+                b.apply(&answer).unwrap();
+                b.apply(&lead).unwrap();
+                b.apply(&other_mine).unwrap();
+                b.apply(&(9 - lead)).unwrap();
+                assert!(b.is_terminal());
+                b.evaluate(0)
+            })
+            .collect()
+    };
+    assert_eq!(distribution(10), BTreeSet::from([6000, 15000]));
+    assert_eq!(distribution(2), BTreeSet::from([5000, 10000]));
+
+    let model = fixture();
+    let before = model.clone();
+    let est = mcts_estimates(&model, 99, 60);
+    assert_eq!(model, before, "the search evaluates on forks");
+    assert_eq!(est.rollouts, 60);
+    let actions: Vec<i64> = est.candidates.iter().map(|c| c.action).collect();
+    assert_eq!(actions, [2, 10], "both actions of the one decision are evaluated");
+    for c in &est.candidates {
+        assert_eq!(c.visits, 30, "card {}: an equal share of the rollouts", c.action);
+        assert_eq!(c.outcomes.values().sum::<u64>(), c.visits, "card {}: every rollout is in the distribution", c.action);
+        let observed: BTreeSet<i64> = c.outcomes.keys().copied().collect();
+        assert_eq!(observed, distribution(c.action), "card {}: the observed outcomes are its distribution", c.action);
+        let total: i64 = c.outcomes.iter().map(|(v, n)| v * *n as i64).sum();
+        assert_eq!(c.total, total);
+        assert_eq!(c.mean, Some(total / c.visits as i64), "card {}", c.action);
+    }
+    assert_ne!(est.candidates[0].outcomes.keys().collect::<Vec<_>>(), est.candidates[1].outcomes.keys().collect::<Vec<_>>());
+    let best = est.best().unwrap();
+    let other = est.candidates.iter().find(|c| c.action != best.action).unwrap();
+    assert!(best.mean > other.mean, "{est:?}");
+    let search = mcts_search(&model, 99, 60);
+    assert_eq!(search.best_action, Some(best.action));
+    assert_eq!(search.score, best.mean.unwrap());
+    // The same seed gives the same estimates; another seed is another sample of the same two distributions.
+    assert_eq!(mcts_estimates(&model, 99, 60), est);
+    let again = mcts_estimates(&model, 5, 60);
+    for (a, b) in again.candidates.iter().zip(&est.candidates) {
+        assert_eq!(a.outcomes.keys().collect::<Vec<_>>(), b.outcomes.keys().collect::<Vec<_>>());
+    }
+    assert_eq!(model, before);
+}
+
 /// OR-02.T2 (spec 16.1: "MCTS shall define selection, expansion, simulation, and backup policies";
 /// spec 15: "A branch shall not modify its parent or send live requests"; spec 15.1: "Hypothetical sampling
 /// shall not advance the live world's random stream"). Two searches under one seed select the same action
@@ -209,6 +275,65 @@ fn an_infeasible_result_is_distinct_from_a_budget_exhausted_one() {
     assert_ne!(halted.status, proof.status);
     assert_ne!(halted.kind, proof.kind);
     assert_ne!(halted.reason_code, proof.reason_code);
+}
+
+/// OR-03.T3's other half (spec 16.1: the module "shall distinguish a feasible result, proven infeasibility ...";
+/// "Every algorithm shall return a disposition that reflects the actual search result"; D-22: "Finite reference
+/// domains produce verified legal solutions or accurate dispositions"). A sum cap is not broken while a variable it
+/// names can still bring the sum down: x = 2 is over a cap of 1 on its own, but y = -1 brings x + y to 1. The
+/// solver used to cut the branch on the partial sum, try every value, and answer proven infeasible for a problem
+/// that has a solution. Each answer is checked against every assignment of the domains (a brute-force reference), on
+/// the hand case and on bounded problems with negative values.
+#[test]
+fn a_sum_cap_is_not_proven_infeasible_while_a_later_value_can_bring_the_sum_down() {
+    let problem = CspProblem {
+        domains: BTreeMap::from([("x".into(), vec![2]), ("y".into(), vec![-1, 3])]),
+        constraints: vec![Constraint::SumAtMost(vec!["x".into(), "y".into()], 1)],
+    };
+    assert_eq!(
+        solve_csp(&problem, 100).unwrap(),
+        CspOutcome::Feasible { assignment: BTreeMap::from([("x".into(), 2), ("y".into(), -1)]), steps: 2 }
+    );
+
+    // Bounded problems: three variables over values in [-2, 2], a sum cap, a LessThan and a NotEqual.
+    let holds = |c: &Constraint, a: &BTreeMap<String, i64>| match c {
+        Constraint::NotEqual(l, r) => a[l] != a[r],
+        Constraint::LessThan(l, r) => a[l] < a[r],
+        Constraint::SumAtMost(vs, cap) => vs.iter().map(|v| a[v]).sum::<i64>() <= *cap,
+    };
+    for seed in 0..300u64 {
+        let mut rng = BranchRng::seeded(seed, "csp_sum");
+        let names = ["a", "b", "c"];
+        let domains: BTreeMap<String, Vec<i64>> = names
+            .iter()
+            .map(|n| (n.to_string(), (0..1 + rng.below(3)).map(|_| rng.below(5) as i64 - 2).collect()))
+            .collect();
+        let cap = rng.below(5) as i64 - 3;
+        let constraints = vec![
+            Constraint::SumAtMost(vec!["a".into(), "b".into(), "c".into()], cap),
+            Constraint::LessThan(names[rng.below(3) as usize].into(), names[rng.below(3) as usize].into()),
+        ];
+        // Brute force over every assignment.
+        let mut any = false;
+        for &a in &domains["a"] {
+            for &b in &domains["b"] {
+                for &c in &domains["c"] {
+                    let asg = BTreeMap::from([("a".to_string(), a), ("b".to_string(), b), ("c".to_string(), c)]);
+                    any |= constraints.iter().all(|k| holds(k, &asg));
+                }
+            }
+        }
+        let p = CspProblem { domains: domains.clone(), constraints: constraints.clone() };
+        match solve_csp(&p, 10_000).unwrap() {
+            CspOutcome::Feasible { assignment, .. } => {
+                assert!(any, "seed {seed}: feasible but no assignment exists");
+                assert!(constraints.iter().all(|k| holds(k, &assignment)), "seed {seed}: {assignment:?} breaks {constraints:?}");
+                assert!(assignment.iter().all(|(v, x)| domains[v].contains(x)), "seed {seed}");
+            }
+            CspOutcome::ProvenInfeasible { .. } => assert!(!any, "seed {seed}: proven infeasible, but {domains:?} under {constraints:?} has a solution"),
+            CspOutcome::BudgetExhausted { .. } => panic!("seed {seed}: 10000 steps exhausted on 27 assignments"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------

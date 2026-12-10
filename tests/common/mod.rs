@@ -23,6 +23,8 @@ pub struct MockWorld {
     pub queries: Cell<u64>,
     /// A stand-in for the world's own random stream: a count that must stay at zero.
     pub draws: Cell<u64>,
+    /// The world's event log, served by `read_events`.
+    pub events: Vec<Event>,
 }
 
 impl MockWorld {
@@ -32,6 +34,7 @@ impl MockWorld {
             facts,
             queries: Cell::new(0),
             draws: Cell::new(0),
+            events: Vec::new(),
         }
     }
 
@@ -76,8 +79,10 @@ impl Provider for MockWorld {
         Ok(ProjectionPage { frontier: self.frontier.clone(), items })
     }
 
-    fn read_events(&self, _scope: &str, _after: Cursor, _through: Option<Cursor>, _filter: &EventFilter, _observer: &Observer, _limit: usize) -> Result<EventPage> {
-        Ok(EventPage { events: Vec::<Event>::new(), next_cursor: self.frontier.cursor, frontier: self.frontier.clone() })
+    fn read_events(&self, _scope: &str, after: Cursor, _through: Option<Cursor>, _filter: &EventFilter, _observer: &Observer, limit: usize) -> Result<EventPage> {
+        let events: Vec<Event> = self.events.iter().filter(|e| e.sequence > after).take(limit).cloned().collect();
+        let next_cursor = events.last().map_or(after, |e| e.sequence);
+        Ok(EventPage { events, next_cursor, frontier: self.frontier.clone() })
     }
 }
 

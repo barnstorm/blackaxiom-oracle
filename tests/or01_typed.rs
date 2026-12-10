@@ -397,6 +397,47 @@ fn a_constraint_on_an_unknown_variable_is_refused_with_a_named_code() {
     assert!(matches!(solve_csp(&feasible, 1).unwrap(), CspOutcome::BudgetExhausted { .. }));
 }
 
+/// The same refusal, one case at a time, so that each kind of constraint and each position a variable can be named
+/// in is checked on its own (a check that read only the first variable of a constraint, or skipped one kind, or
+/// stopped after the first constraint, fails here). Each problem is feasible if the unknown name is ignored: x and
+/// y range over 1 and 2, and every constraint that names only them can be met, so the silent behaviour this replaces
+/// would answer `Feasible`. The refusal names the variable and the constraint.
+#[test]
+fn every_constraint_kind_refuses_an_unknown_variable_in_every_position() {
+    let ghost = || "ghost".to_string();
+    let (x, y) = (|| "x".to_string(), || "y".to_string());
+    let cases: Vec<(&str, Vec<Constraint>)> = vec![
+        ("NotEqual, left", vec![Constraint::NotEqual(ghost(), x())]),
+        ("NotEqual, right", vec![Constraint::NotEqual(x(), ghost())]),
+        ("LessThan, left", vec![Constraint::LessThan(ghost(), x())]),
+        ("LessThan, right", vec![Constraint::LessThan(x(), ghost())]),
+        ("SumAtMost, alone", vec![Constraint::SumAtMost(vec![ghost()], 5)]),
+        ("SumAtMost, first", vec![Constraint::SumAtMost(vec![ghost(), x()], 5)]),
+        ("SumAtMost, last", vec![Constraint::SumAtMost(vec![x(), y(), ghost()], 5)]),
+        ("SumAtMost, middle", vec![Constraint::SumAtMost(vec![x(), ghost(), y()], 5)]),
+        ("second constraint", vec![Constraint::LessThan(x(), y()), Constraint::NotEqual(y(), ghost())]),
+    ];
+    for (label, constraints) in cases {
+        let declared: Vec<Constraint> = constraints.iter().filter(|c| !c.variables().contains(&"ghost")).cloned().collect();
+        let domains = BTreeMap::from([("x".into(), vec![1, 2]), ("y".into(), vec![1, 2])]);
+        // Control: without the constraint that names the unknown variable, the problem is feasible.
+        assert!(
+            matches!(solve_csp(&CspProblem { domains: domains.clone(), constraints: declared }, 100).unwrap(), CspOutcome::Feasible { .. }),
+            "{label}: the control is feasible"
+        );
+        let err = match solve_csp(&CspProblem { domains, constraints }, 100) {
+            Err(e) => e,
+            Ok(outcome) => panic!("{label}: a constraint on an unknown variable was not refused: {outcome:?}"),
+        };
+        assert_eq!(err.code, ErrorCode::UnknownReference, "{label}: {err}");
+        assert!(err.message.contains("ghost"), "{label}: the refusal names the variable: {err}");
+        assert!(
+            ["NotEqual", "LessThan", "SumAtMost"].iter().any(|kind| err.message.contains(kind)),
+            "{label}: the refusal names the constraint: {err}"
+        );
+    }
+}
+
 fn capped_with_ghost() -> CspProblem {
     CspProblem {
         domains: BTreeMap::from([("x".into(), vec![2]), ("ghost".into(), vec![1])]),

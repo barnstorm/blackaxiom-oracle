@@ -175,3 +175,99 @@ fn the_provider_is_unchanged_after_the_evaluation_and_a_moved_frontier_is_stale(
     let err = ProviderModel::from_permitted(&world, &observer, &frontier, &assumptions).unwrap_err();
     assert_eq!(err.code, ErrorCode::StaleCursor);
 }
+
+fn world_event(sequence: u64, event_type: &str) -> nexus::Event {
+    nexus::Event {
+        event_id: format!("mock:ev:{sequence}"),
+        source: "mock:world".into(),
+        sequence,
+        tick: 10,
+        event_type: event_type.into(),
+        actor_id: None,
+        subject_ids: vec!["market".into()],
+        payload: Value::Null,
+        cause_event_ids: vec![],
+        correlation_id: None,
+        visibility: "public".into(),
+        schema_version: 1,
+    }
+}
+
+/// OR-04.T1 and T3 with the rest of the model contract (spec 15: `sample` gives a "Hypothetical stochastic
+/// outcome", `terminal` the "Terminal state and permitted result", `hash` a "Canonical model identity for
+/// equivalence testing", `release` releases the model; spec 15.1: "A sampled hidden state shall be identified as
+/// hypothetical"; "Hypothetical sampling shall not advance the live world's random stream"). A model is evaluated
+/// over a sequence of actions to its horizon, where it is terminal and gives its result; `sample` draws again from
+/// the declared pool on the model's own stream and marks the draw hypothetical; two models from the same world,
+/// observer, frontier and assumptions hash the same and a changed one differently. Then the model and its branches
+/// are released and dropped. Through all of it the world is unchanged: its facts, its frontier, its event log
+/// (read through the contract before and after) and its random stream; nothing was queried after the build.
+#[test]
+fn evaluation_sampling_and_disposal_leave_the_world_its_state_event_log_and_random_stream() {
+    let mut world = sample_world();
+    world.events = vec![world_event(1, "market.opened"), world_event(2, "grain.delivered")];
+    let observer = Observer::scoped("agent.1", &["public"]);
+    let frontier = world.get_frontier("world").unwrap();
+    let read_log = |w: &MockWorld| w.read_events("world", 0, None, &nexus::EventFilter::default(), &observer, 100).unwrap().events;
+    let log_before = read_log(&world);
+    assert_eq!(log_before.len(), 2);
+    let facts_before = world.facts.clone();
+
+    let buy = ProviderAction {
+        id: "buy".into(),
+        subject: "market".into(),
+        predicate: "grain".into(),
+        change: FactChange::Add { delta: 2, min: Some(0), max: Some(20) },
+    };
+    let assumptions = Assumptions::new(8)
+        .with_unknown_pool("region", "weather", vec![Value::Str("clear".into()), Value::Str("rain".into())])
+        .with_action(buy.clone())
+        .with_objective("market", "grain")
+        .with_max_steps(3);
+    let root = ProviderModel::create_root(&world, &observer, &frontier, &assumptions).unwrap();
+    let queries_after_build = world.queries.get();
+    assert_eq!(root.hash(), ProviderModel::create_root(&world, &observer, &frontier, &assumptions).unwrap().hash(), "the same inputs, the same identity");
+    let queries_after_build = queries_after_build + 1;
+
+    // A sequence of actions to the horizon: terminal, with its result.
+    let mut branch = root.fork("to_horizon");
+    let mut values = Vec::new();
+    while !branch.is_terminal() {
+        assert_eq!(branch.terminal_result(), None);
+        let acts = branch.enumerate_actions(8);
+        assert_eq!(acts, vec![buy.clone()]);
+        branch.apply(&acts[0]).unwrap();
+        values.push(branch.evaluate(0));
+    }
+    assert_eq!(values, [7000, 9000, 11000]);
+    assert_eq!(branch.terminal_result(), Some(Value::Int(11000)));
+    assert!(branch.enumerate_actions(8).is_empty(), "a terminal model offers no action");
+    assert_ne!(branch.hash(), root.hash());
+
+    // Sampling: the model's own stream, marked hypothetical, from the declared pool.
+    let mut sampler = root.fork("sampler");
+    let draws_before = sampler.rng.draws;
+    let s = sampler.sample().unwrap();
+    assert_eq!(s.get("hypothetical"), Some(&Value::Bool(true)));
+    let drawn = s.get("sampled").and_then(|m| m.get("region.weather")).cloned().unwrap();
+    assert!(drawn == Value::Str("clear".into()) || drawn == Value::Str("rain".into()), "{drawn:?}");
+    assert!(sampler.rng.draws > draws_before, "the draw is on the model's stream");
+    assert_eq!(sampler.sampled_unknown("region", "weather"), Some(&drawn));
+    assert_eq!(sampler.fact("region", "weather"), None, "a sample is not an observation");
+
+    // Disposal.
+    let mut root = root;
+    for m in [&mut root, &mut branch, &mut sampler] {
+        m.release();
+        assert!(m.is_released());
+        assert!(m.apply(&buy).is_err());
+        assert!(m.sample().is_err());
+    }
+    drop((root, branch, sampler));
+
+    assert_eq!(world.facts, facts_before);
+    assert_eq!(world.get_frontier("world").unwrap(), frontier);
+    assert_eq!(read_log(&world), log_before, "the event log is as it was");
+    assert_eq!(world.draws.get(), 0);
+    assert_eq!(world.queries.get(), queries_after_build, "evaluation and disposal read nothing from the world");
+}

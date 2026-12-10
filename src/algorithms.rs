@@ -914,14 +914,58 @@ pub fn alpha_beta<M: HypotheticalModel>(model: &M, max_depth: u32, node_budget: 
 // 6. Monte Carlo Tree Search (seeded deterministic rollouts, isolated branch RNG) (spec 16.1, D-21)
 // ============================================================================
 
-pub fn mcts_search<M: HypotheticalModel>(model: &M, seed: u64, rollouts: u64) -> SearchResult<M::Action> {
+/// One root action's estimate and visit statistics from `mcts_estimates` (spec 16: MCTS gives "Candidate
+/// estimates and visit statistics"). `outcomes` is the distribution the rollouts observed: each evaluated outcome,
+/// from the root player's perspective, with the number of rollouts that ended in it. `mean` is the integer mean of
+/// those outcomes (rounded toward zero), `None` when the action was never evaluated.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandidateEstimate<A> {
+    pub action: A,
+    pub visits: u64,
+    pub total: i64,
+    pub mean: Option<i64>,
+    pub outcomes: BTreeMap<i64, u64>,
+}
+
+/// Every root action's estimate, in the model's enumeration order, and the rollouts spent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MctsEstimates<A> {
+    pub candidates: Vec<CandidateEstimate<A>>,
+    pub rollouts: u64,
+}
+
+impl<A: Clone> MctsEstimates<A> {
+    /// The candidate with the highest mean; the first in enumeration order on a tie.
+    pub fn best(&self) -> Option<&CandidateEstimate<A>> {
+        let mut best: Option<&CandidateEstimate<A>> = None;
+        for c in &self.candidates {
+            if let Some(mean) = c.mean {
+                if best.and_then(|b| b.mean).map_or(true, |b| mean > b) {
+                    best = Some(c);
+                }
+            }
+        }
+        best
+    }
+}
+
+/// Seeded flat Monte Carlo evaluation of each root action (spec 16.1: "MCTS shall define selection, expansion,
+/// simulation, and backup policies"). Selection: the root actions in turn (round robin), so each gets an equal
+/// share of `rollouts`. Expansion: the chosen root action applied to a fork of the model. Simulation: random
+/// legal moves drawn from the search's own `BranchRng` (never the model's or a live stream), up to 32 moves or a
+/// terminal state. Backup: the final state's evaluation for the root player is added to that action's total and
+/// its outcome distribution. A root action the model refuses is not evaluated (its rollout is spent). The model
+/// is never mutated: every rollout runs on a fork.
+pub fn mcts_estimates<M: HypotheticalModel>(model: &M, seed: u64, rollouts: u64) -> MctsEstimates<M::Action> {
     let root_player = model.current_player();
     let actions = model.enumerate_actions(64);
+    let mut candidates: Vec<CandidateEstimate<M::Action>> = actions
+        .iter()
+        .map(|a| CandidateEstimate { action: a.clone(), visits: 0, total: 0, mean: None, outcomes: BTreeMap::new() })
+        .collect();
     if actions.is_empty() {
-        return SearchResult { best_action: None, score: 0, nodes_visited: 0, budget_exhausted: false };
+        return MctsEstimates { candidates, rollouts: 0 };
     }
-    let mut totals = vec![0i64; actions.len()];
-    let mut visits = vec![0u64; actions.len()];
     let mut rng = BranchRng::seeded(seed, "mcts_root");
 
     for iter in 0..rollouts {
@@ -942,26 +986,40 @@ pub fn mcts_search<M: HypotheticalModel>(model: &M, seed: u64, rollouts: u64) ->
             }
             steps += 1;
         }
-        totals[idx] += sim.evaluate(root_player);
-        visits[idx] += 1;
+        let value = sim.evaluate(root_player);
+        let c = &mut candidates[idx];
+        c.total += value;
+        c.visits += 1;
+        *c.outcomes.entry(value).or_insert(0) += 1;
     }
-
-    let mut best_idx = 0;
-    let mut best_avg = i64::MIN;
-    for i in 0..actions.len() {
-        if visits[i] > 0 {
-            let avg = totals[i] / (visits[i] as i64);
-            if avg > best_avg {
-                best_avg = avg;
-                best_idx = i;
-            }
+    for c in &mut candidates {
+        if c.visits > 0 {
+            c.mean = Some(c.total / c.visits as i64);
         }
     }
-    SearchResult {
-        best_action: Some(actions[best_idx].clone()),
-        score: best_avg,
-        nodes_visited: rollouts,
-        budget_exhausted: false,
+    MctsEstimates { candidates, rollouts }
+}
+
+/// The best root action by `mcts_estimates`, with its mean as the score.
+pub fn mcts_search<M: HypotheticalModel>(model: &M, seed: u64, rollouts: u64) -> SearchResult<M::Action> {
+    let estimates = mcts_estimates(model, seed, rollouts);
+    if estimates.candidates.is_empty() {
+        return SearchResult { best_action: None, score: 0, nodes_visited: 0, budget_exhausted: false };
+    }
+    match estimates.best() {
+        Some(best) => SearchResult {
+            best_action: Some(best.action.clone()),
+            score: best.mean.unwrap_or(0),
+            nodes_visited: rollouts,
+            budget_exhausted: false,
+        },
+        // No root action could be evaluated: the first action and the lowest score, as before.
+        None => SearchResult {
+            best_action: Some(estimates.candidates[0].action.clone()),
+            score: i64::MIN,
+            nodes_visited: rollouts,
+            budget_exhausted: false,
+        },
     }
 }
 
@@ -1017,7 +1075,11 @@ pub fn solve_csp(problem: &CspProblem, step_budget: u64) -> Result<CspOutcome> {
     let mut assign: BTreeMap<String, i64> = BTreeMap::new();
     let mut steps = 0u64;
 
-    fn consistent(assign: &BTreeMap<String, i64>, constraints: &[Constraint]) -> bool {
+    /// Whether `assign` can still be extended to satisfy every constraint, by what is known so far. A relation
+    /// between two variables is checked once both are assigned. A sum cap is broken only when the assigned values
+    /// plus the least value each unassigned variable it names can still take exceed it: a later negative value can
+    /// bring the sum back down, and cutting the branch earlier would report a false proof of infeasibility.
+    fn consistent(assign: &BTreeMap<String, i64>, constraints: &[Constraint], domains: &BTreeMap<String, Vec<i64>>) -> bool {
         for c in constraints {
             match c {
                 Constraint::NotEqual(a, b) => {
@@ -1035,8 +1097,14 @@ pub fn solve_csp(problem: &CspProblem, step_budget: u64) -> Result<CspOutcome> {
                     }
                 }
                 Constraint::SumAtMost(vs, cap) => {
-                    let sum: i64 = vs.iter().filter_map(|v| assign.get(v)).sum();
-                    if sum > *cap {
+                    let least: i64 = vs
+                        .iter()
+                        .map(|v| match assign.get(v) {
+                            Some(x) => *x,
+                            None => domains.get(v).and_then(|d| d.iter().min()).copied().unwrap_or(0),
+                        })
+                        .fold(0i64, i64::saturating_add);
+                    if least > *cap {
                         return false;
                     }
                 }
@@ -1069,7 +1137,7 @@ pub fn solve_csp(problem: &CspProblem, step_budget: u64) -> Result<CspOutcome> {
             }
             *steps += 1;
             assign.insert(var.clone(), val);
-            if consistent(assign, &problem.constraints) {
+            if consistent(assign, &problem.constraints, &problem.domains) {
                 match backtrack(idx + 1, vars, problem, assign, steps, budget) {
                     Bt::Found => return Bt::Found,
                     Bt::Budget => return Bt::Budget,
