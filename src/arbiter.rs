@@ -2,7 +2,7 @@
 //! multi-objective policies, and interruption rules (spec 13, D-18, D-19).
 
 use crate::protocol::{DecisionResult, JobStatus};
-use nexus::Tick;
+use nexus::{Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Multi-objective ranking policy (spec 13).
@@ -83,6 +83,11 @@ pub struct Arbiter {
     pub available_resources: BTreeMap<String, i64>,
     pub active_commitments: BTreeMap<String, ActiveCommitment>,
     pub objective_weights: Vec<i64>,
+    /// The consumer policy for partial plans (spec 10: "Only dispatch a partial plan when the consumer policy
+    /// explicitly permits its executable prefix"). False by default: a `partial` result is rejected
+    /// `PARTIAL_NOT_PERMITTED`. When true, a partial result is eligible only if its proposal names a nonempty
+    /// `executable_prefix`; otherwise it is rejected `NO_EXECUTABLE_PREFIX`.
+    pub permit_partial_prefix: bool,
 }
 
 impl Arbiter {
@@ -99,6 +104,18 @@ impl Arbiter {
             if !matches!(c.result.status, JobStatus::Completed | JobStatus::Partial) {
                 outcome.rejected.push(RejectedProposal { result_id: c.result.result_id, reason_code: "INVALID_STATUS".into() });
                 continue;
+            }
+            if c.result.status == JobStatus::Partial {
+                // Spec 10: "Only dispatch a partial plan when the consumer policy explicitly permits its executable prefix".
+                if !self.permit_partial_prefix {
+                    outcome.rejected.push(RejectedProposal { result_id: c.result.result_id, reason_code: "PARTIAL_NOT_PERMITTED".into() });
+                    continue;
+                }
+                let has_prefix = c.result.proposal.get("executable_prefix").and_then(Value::as_list).is_some_and(|steps| !steps.is_empty());
+                if !has_prefix {
+                    outcome.rejected.push(RejectedProposal { result_id: c.result.result_id, reason_code: "NO_EXECUTABLE_PREFIX".into() });
+                    continue;
+                }
             }
             if c.result.valid_until_tick.map_or(false, |vt| tick > vt) {
                 outcome.rejected.push(RejectedProposal { result_id: c.result.result_id, reason_code: "EXPIRED".into() });

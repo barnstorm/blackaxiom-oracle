@@ -177,3 +177,61 @@ fn an_infeasible_job_and_a_budget_exhausted_one_differ_by_status_and_code_throug
     assert_eq!(late.status, Status::Expired, "{late:?}");
     assert_eq!(detail(&late, "job_status").as_deref(), Some("expired"));
 }
+
+/// The reference arbiter and a partial plan (spec 10: "Only dispatch a partial plan when the consumer policy
+/// explicitly permits its executable prefix"; spec 13: the arbiter first removes "invalid, expired, or unauthorized
+/// proposals" and records "selected and rejected proposal IDs with reason codes"). Three proposals in three control
+/// scopes: a completed action proposal, a partial plan whose executable prefix is `get_axe`, and the GOAP job's
+/// partial result taken from a real job advanced one expansion through `submit` and `advance_job` (a search in
+/// progress, with no prefix). The arbiter's default policy does not permit partial plans: both partials are rejected
+/// `PARTIAL_NOT_PERMITTED`, though they score higher than the completed proposal, which is selected. With
+/// `permit_partial_prefix` set, the partial plan with a prefix is selected, the GOAP partial is rejected
+/// `NO_EXECUTABLE_PREFIX` (nothing in it can be dispatched), and the completed proposal is selected as before.
+#[test]
+fn a_partial_plan_is_dispatched_only_when_the_policy_permits_its_executable_prefix() {
+    use oracle::arbiter::{Arbiter, ArbitrationOutcome, ArbitrationPolicy, ProposalClaim};
+
+    let mut rt = DecisionRuntime::new(6);
+    rt.register_provider(Box::new(GoapProvider::new("native:goap", fire_actions()).unwrap())).unwrap();
+    submit(&mut rt, "op:search", "native:goap", &planning_job("job:search", warm(), 100));
+    let mut searching = rt.advance_job("job:search", &WorkBudget::single("node_expansion", 1)).unwrap();
+    assert_eq!(searching.status, JobStatus::Partial);
+    searching.score = Some(Score { scale: "demo:utility@1".into(), value: 50 });
+
+    let ctx = DecisionContext::new("job:arb", "agent:1", DecisionStage::Planning, 1, 1);
+    let mut prefix = DecisionResult::completed(
+        &ctx,
+        "res:prefix",
+        ResultKind::PlanProposal,
+        Value::map([("steps", Value::List(vec!["get_axe".into(), "chop_wood".into()])), ("executable_prefix", Value::List(vec!["get_axe".into()]))]),
+    );
+    prefix.status = JobStatus::Partial;
+    prefix.score = Some(Score { scale: "demo:utility@1".into(), value: 40 });
+    let mut whole = DecisionResult::completed(&ctx, "res:whole", ResultKind::ActionProposal, Value::map([("action", "rest".into())]));
+    whole.score = Some(Score { scale: "demo:utility@1".into(), value: 10 });
+
+    let claims = || {
+        vec![
+            ProposalClaim::from_result(searching.clone(), "agent:1", "scope:search"),
+            ProposalClaim::from_result(prefix.clone(), "agent:1", "scope:prefix"),
+            ProposalClaim::from_result(whole.clone(), "agent:1", "scope:whole"),
+        ]
+    };
+    let selected = |o: &ArbitrationOutcome| o.selected.iter().map(|r| r.result_id.clone()).collect::<Vec<_>>();
+    let rejected = |o: &ArbitrationOutcome| o.rejected.iter().map(|r| (r.result_id.clone(), r.reason_code.clone())).collect::<Vec<_>>();
+
+    let strict = Arbiter::new(ArbitrationPolicy::PriorityWithCommitment);
+    assert!(!strict.permit_partial_prefix, "partial plans are not permitted unless the policy says so");
+    let out = strict.arbitrate(1, claims());
+    assert_eq!(selected(&out), ["res:whole"]);
+    assert_eq!(
+        rejected(&out),
+        [("res:goap:job:search".to_string(), "PARTIAL_NOT_PERMITTED".to_string()), ("res:prefix".to_string(), "PARTIAL_NOT_PERMITTED".to_string())]
+    );
+
+    let mut permissive = Arbiter::new(ArbitrationPolicy::PriorityWithCommitment);
+    permissive.permit_partial_prefix = true;
+    let out = permissive.arbitrate(1, claims());
+    assert_eq!(selected(&out), ["res:prefix", "res:whole"]);
+    assert_eq!(rejected(&out), [("res:goap:job:search".to_string(), "NO_EXECUTABLE_PREFIX".to_string())]);
+}
