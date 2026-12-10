@@ -215,21 +215,38 @@ impl ProviderDescriptor {
     }
 }
 
-/// Separate work limits per declared unit (spec 12).
+/// Separate work limits per declared unit (spec 12). As a job's budget (`DecisionContext::budget`), `limits` is the
+/// job's total, a hard limit. As a work slice (spec 12: "A work slice shall include the remaining job budget and a
+/// per-call limit"), `limits` is the per-call limit and `remaining` the job budget left, per unit, which
+/// `DecisionRuntime::advance_job` fills from the job's budget and the work it has used. A provider spends at most
+/// `allowed_for(unit)` in the call.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkBudget {
     pub limits: BTreeMap<String, u64>,
+    /// The job budget left, per unit; a unit absent here has no job budget declared.
+    pub remaining: BTreeMap<String, u64>,
 }
 
 impl WorkBudget {
     pub fn single(unit: &str, limit: u64) -> Self {
         let mut limits = BTreeMap::new();
         limits.insert(unit.into(), limit);
-        WorkBudget { limits }
+        WorkBudget { limits, remaining: BTreeMap::new() }
     }
 
     pub fn limit_for(&self, unit: &str) -> u64 {
         self.limits.get(unit).copied().unwrap_or(0)
+    }
+
+    /// The job budget left for `unit`, when the slice carries one.
+    pub fn remaining_for(&self, unit: &str) -> Option<u64> {
+        self.remaining.get(unit).copied()
+    }
+
+    /// What a provider may spend of `unit` in this call: the per-call limit, held to the job budget left.
+    pub fn allowed_for(&self, unit: &str) -> u64 {
+        let per_call = self.limit_for(unit);
+        self.remaining_for(unit).map_or(per_call, |left| per_call.min(left))
     }
 
     /// Validates that `next` usage is monotonically non-decreasing relative to `prev` (spec 12).
@@ -255,22 +272,37 @@ impl WorkBudget {
         false
     }
 
+    /// As data: `{unit: limit, ...}`, and with a job budget left, `remaining: {unit: left, ...}` beside the limits.
     pub fn to_value(&self) -> Value {
-        Value::Map(self.limits.iter().map(|(k, v)| (k.clone(), Value::Int(*v as i64))).collect())
+        let mut m: BTreeMap<String, Value> = self.limits.iter().map(|(k, v)| (k.clone(), Value::Int(*v as i64))).collect();
+        if !self.remaining.is_empty() {
+            m.insert("remaining".into(), Value::Map(self.remaining.iter().map(|(k, v)| (k.clone(), Value::Int(*v as i64))).collect()));
+        }
+        Value::Map(m)
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
-        let mut limits = BTreeMap::new();
-        if let Some(m) = v.as_map() {
+        let counts = |m: &BTreeMap<String, Value>| -> Result<BTreeMap<String, u64>> {
+            let mut out = BTreeMap::new();
             for (k, val) in m {
                 let n = val.as_int().ok_or_else(|| bad("budget limit must be int"))?;
                 if n < 0 {
                     return Err(bad("budget limit must be non-negative"));
                 }
-                limits.insert(k.clone(), n as u64);
+                out.insert(k.clone(), n as u64);
             }
+            Ok(out)
+        };
+        let mut b = WorkBudget::default();
+        if let Some(m) = v.as_map() {
+            let mut limits = m.clone();
+            if let Some(rem) = limits.remove("remaining") {
+                let rem = rem.as_map().ok_or_else(|| bad("remaining must be a map of units to counts"))?;
+                b.remaining = counts(rem)?;
+            }
+            b.limits = counts(&limits)?;
         }
-        Ok(WorkBudget { limits })
+        Ok(b)
     }
 }
 

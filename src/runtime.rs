@@ -404,11 +404,20 @@ impl DecisionRuntime {
             return Err(e);
         }
 
+        // Spec 12: "A work slice shall include the remaining job budget and a per-call limit." The budget left is the
+        // job's budget less the work it has used, per unit, held to any the caller's slice already carries.
+        let job_budget = ctx_clone.budget.clone();
+        let mut slice = slice.clone();
+        for (unit, total) in &job_budget.limits {
+            let left = total.saturating_sub(prev_work.get(unit).copied().unwrap_or(0));
+            let held = slice.remaining_for(unit).map_or(left, |given| given.min(left));
+            slice.remaining.insert(unit.clone(), held);
+        }
         let reg = self
             .providers
             .get_mut(&provider_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))?;
-        let res = match reg.provider.advance(job_id, slice) {
+        let res = match reg.provider.advance(job_id, &slice) {
             Ok(r) => r,
             Err(e) => {
                 // Failure isolation: mark failed provider without stopping unrelated scopes (D-33).
@@ -428,6 +437,27 @@ impl DecisionRuntime {
             return Err(NexusError::new(
                 ErrorCode::NotAuthorised,
                 format!("result epoch {} does not match job epoch {epoch}", res.decision_epoch),
+            ));
+        }
+        // The job's budget is a hard limit whatever the provider (spec 12: "enforce ... limits outside the provider";
+        // D-13): a result bought with more work than the budget is not accepted, and the job is budget exhausted.
+        if job_budget.exceeds(&res.work_used) {
+            let j = self.jobs.get_mut(job_id).unwrap();
+            j.work_used = res.work_used.clone();
+            j.status = JobStatus::BudgetExhausted;
+            j.failure = Some(ErrorCode::WorkLimitReached);
+            self.traces.push(DecisionTrace {
+                job_id: job_id.into(),
+                subject_id,
+                provider_id,
+                context_hash: ctx_hash,
+                result_id: String::new(),
+                status: JobStatus::BudgetExhausted,
+                reason_code: "WORK_LIMIT_EXCEEDED".into(),
+            });
+            return Err(NexusError::new(
+                ErrorCode::WorkLimitReached,
+                format!("job {job_id} reported work {:?} beyond its budget {:?}", res.work_used, job_budget.limits),
             ));
         }
 

@@ -235,3 +235,118 @@ fn a_partial_plan_is_dispatched_only_when_the_policy_permits_its_executable_pref
     assert_eq!(selected(&out), ["res:prefix", "res:whole"]);
     assert_eq!(rejected(&out), [("res:goap:job:search".to_string(), "NO_EXECUTABLE_PREFIX".to_string())]);
 }
+
+/// OR-03.T3: "An infeasible result is distinct from a work-budget-exhausted result. The caller can distinguish the
+/// two without parsing descriptive text" — and that holds only if the job's budget is a hard limit, so that "budget
+/// exhausted" does not depend on how the caller slices the work (spec 12: "A work slice shall include the remaining
+/// job budget and a per-call limit"; "A provider shall stop at a documented safe point before exceeding a hard work
+/// limit"; D-13: "Search stops within its declared hard work bound"). Through `submit`, `advance_job` and `status`:
+/// - A GOAP job with a total budget of one expansion, advanced with a slice of 100, spends one expansion and reads
+///   `budget_exhausted` / `BUDGET_EXHAUSTED_NO_PROOF`, the receipt `failed` / `WORK_LIMIT_REACHED`; no plan is bought
+///   with work past the budget, and a further advance spends nothing more.
+/// - An infeasible problem whose proof takes N expansions, under a budget of N - 1, reads budget exhausted and never
+///   `PROVEN_INFEASIBLE`, whatever the slice size (1, 2, N - 1, N, 100, 10000); under a budget of exactly N it reads
+///   `PROVEN_INFEASIBLE` with N expansions spent, whatever the slice size.
+/// - The runtime holds any provider to the job's budget: a host callback that reports more work than the job's budget
+///   has its result refused `WORK_LIMIT_REACHED`, not accepted, and the job reads `budget_exhausted`.
+#[test]
+fn a_job_budget_is_a_hard_limit_whatever_the_slice_size() {
+    let used = |res: &DecisionResult| res.work_used.get("node_expansion").copied().unwrap_or(0);
+    let mut rt = DecisionRuntime::new(4);
+    rt.register_provider(Box::new(GoapProvider::new("native:goap", fire_actions()).unwrap())).unwrap();
+    submit(&mut rt, "op:one", "native:goap", &planning_job("job:one", warm(), 1));
+    let res = rt.advance_job("job:one", &WorkBudget::single("node_expansion", 100)).unwrap();
+    assert!(used(&res) <= 1, "{res:?}");
+    assert_eq!((res.status, res.reason_code.as_str()), (JobStatus::BudgetExhausted, "BUDGET_EXHAUSTED_NO_PROOF"), "{res:?}");
+    assert_ne!(res.kind, ResultKind::PlanProposal);
+    let receipt = rt.status("op:one").unwrap();
+    assert_eq!((receipt.status, receipt.code), (Status::Failed, Some(ErrorCode::WorkLimitReached)));
+    assert_eq!(detail(&receipt, "job_status").as_deref(), Some("budget_exhausted"));
+    let again = rt.advance_job("job:one", &WorkBudget::single("node_expansion", 100)).unwrap();
+    assert_eq!((again.status, used(&again)), (JobStatus::BudgetExhausted, used(&res)), "nothing more is spent");
+
+    // The proof's cost, from the direct API with no limit that binds.
+    let fly = || GoapState::from([("can_fly".into(), true.into())]);
+    let initial = GoapState::from([("has_axe".into(), false.into()), ("has_wood".into(), false.into()), ("warm".into(), false.into())]);
+    let n = match plan_goap(initial, fly(), fire_actions(), 1_000_000).unwrap() {
+        GoapOutcome::ProvenInfeasible { expansions } => expansions,
+        other => panic!("{other:?}"),
+    };
+    assert!(n >= 3, "{n}");
+    for (budget, proven) in [(n - 1, false), (n, true)] {
+        for slice in [1, 2, n - 1, n, 100, 10_000] {
+            let job = format!("job:fly:{budget}:{slice}");
+            submit(&mut rt, &format!("op:{job}"), "native:goap", &planning_job(&job, fly(), budget));
+            let mut last = None;
+            for _ in 0..(2 * n + 2) {
+                let res = rt.advance_job(&job, &WorkBudget::single("node_expansion", slice)).unwrap();
+                assert!(used(&res) <= budget, "budget {budget}, slice {slice}: {res:?}");
+                let done = res.status != JobStatus::Partial;
+                last = Some(res);
+                if done {
+                    break;
+                }
+            }
+            let res = last.unwrap();
+            let receipt = rt.status(&format!("op:{job}")).unwrap();
+            if proven {
+                assert_eq!((res.status, res.kind, res.reason_code.as_str(), used(&res)), (JobStatus::Completed, ResultKind::NoDecision, "PROVEN_INFEASIBLE", n), "budget {budget}, slice {slice}");
+                assert_eq!((receipt.status, receipt.code), (Status::Completed, None));
+            } else {
+                assert_eq!((res.status, res.reason_code.as_str()), (JobStatus::BudgetExhausted, "BUDGET_EXHAUSTED_NO_PROOF"), "budget {budget}, slice {slice}: {res:?}");
+                assert_eq!((receipt.status, receipt.code), (Status::Failed, Some(ErrorCode::WorkLimitReached)), "budget {budget}, slice {slice}");
+            }
+        }
+    }
+
+    // Any provider is held to the job's budget by the runtime.
+    let greedy = HostCallbackProvider::new("host:greedy", &[DecisionStage::ActionSelection], |ctx, _| {
+        let mut r = DecisionResult::completed(ctx, &format!("res:{}", ctx.job_id), ResultKind::ActionProposal, Value::map([("action", "everything".into())]));
+        r.work_used = std::collections::BTreeMap::from([("candidate_evaluation".to_string(), 50u64)]);
+        Ok(r)
+    })
+    .unwrap();
+    rt.register_provider(Box::new(greedy)).unwrap();
+    let mut ctx = DecisionContext::new("job:greedy", "agent:2", DecisionStage::ActionSelection, 1, 1);
+    ctx.budget = WorkBudget::single("candidate_evaluation", 10);
+    submit(&mut rt, "op:greedy", "host:greedy", &ctx);
+    let err: NexusError = rt.advance_job("job:greedy", &WorkBudget::single("candidate_evaluation", 100)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::WorkLimitReached, "{err}");
+    assert!(rt.get_result("job:greedy").is_none(), "the overrunning result is not accepted");
+    let receipt = rt.status("op:greedy").unwrap();
+    assert_eq!((receipt.status, receipt.code), (Status::Failed, Some(ErrorCode::WorkLimitReached)));
+    assert_eq!(detail(&receipt, "job_status").as_deref(), Some("budget_exhausted"));
+
+    // The slice a provider is given carries the job budget left and the per-call limit: a host callback that spends
+    // 3 a call under a budget of 7 sees 7, 4 and 1 left, and may spend at most 3, 3 and 1.
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let spent = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let counter = spent.clone();
+    let metered = HostCallbackProvider::new("host:metered", &[DecisionStage::Evaluation], move |ctx, slice| {
+        log.lock().unwrap().push((slice.remaining_for("candidate_evaluation"), slice.allowed_for("candidate_evaluation")));
+        let total = counter.fetch_add(slice.allowed_for("candidate_evaluation"), std::sync::atomic::Ordering::SeqCst) + slice.allowed_for("candidate_evaluation");
+        let mut r = DecisionResult::completed(ctx, &format!("res:{}:{total}", ctx.job_id), ResultKind::Evaluation, Value::Int(total as i64));
+        r.status = JobStatus::Partial;
+        r.work_used = std::collections::BTreeMap::from([("candidate_evaluation".to_string(), total)]);
+        Ok(r)
+    })
+    .unwrap();
+    rt.register_provider(Box::new(metered)).unwrap();
+    let mut ctx = DecisionContext::new("job:metered", "agent:3", DecisionStage::Evaluation, 1, 1);
+    ctx.budget = WorkBudget::single("candidate_evaluation", 7);
+    submit(&mut rt, "op:metered", "host:metered", &ctx);
+    for _ in 0..3 {
+        rt.advance_job("job:metered", &WorkBudget::single("candidate_evaluation", 3)).unwrap();
+    }
+    assert_eq!(*seen.lock().unwrap(), [(Some(7), 3), (Some(4), 3), (Some(1), 1)]);
+    assert_eq!(spent.load(std::sync::atomic::Ordering::SeqCst), 7);
+
+    // The slice's data form carries both, and reads back the same.
+    let mut slice = WorkBudget::single("node_expansion", 100);
+    slice.remaining.insert("node_expansion".into(), 1);
+    assert_eq!(slice.allowed_for("node_expansion"), 1);
+    let data = slice.to_value();
+    assert_eq!(data.get("remaining").and_then(|r| r.get("node_expansion")), Some(&Value::Int(1)));
+    assert_eq!(WorkBudget::from_value(&data).unwrap(), slice);
+}

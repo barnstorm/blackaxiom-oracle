@@ -590,7 +590,9 @@ impl GoapSearch {
         Ok(GoapSearch { actions, goal, open, best_g, expansions: 0, finished: None })
     }
 
-    /// Advances the search by at most `slice_expansions` node expansions.
+    /// Advances the search by at most `slice_expansions` node expansions, the documented safe point being between
+    /// two expansions. A slice that ends with nothing left to expand (only entries a cheaper path has superseded) has
+    /// finished the proof: the outcome is `ProvenInfeasible` with no further expansion spent.
     pub fn step(&mut self, slice_expansions: u64) -> GoapOutcome {
         if let Some(done) = &self.finished {
             return done.clone();
@@ -625,6 +627,18 @@ impl GoapSearch {
                     self.open.insert((f, ng, np, next));
                 }
             }
+        }
+        while let Some((_, g, _, state)) = self.open.first() {
+            if self.best_g.get(state).map_or(false, |&bg| *g > bg) {
+                self.open.pop_first();
+            } else {
+                break;
+            }
+        }
+        if self.open.is_empty() {
+            let res = GoapOutcome::ProvenInfeasible { expansions: self.expansions };
+            self.finished = Some(res.clone());
+            return res;
         }
         GoapOutcome::BudgetExhausted { expansions: self.expansions }
     }
@@ -708,8 +722,21 @@ impl DecisionProvider for GoapProvider {
             .jobs
             .get_mut(job_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown job {job_id}")))?;
-        let slice_limit = slice.limit_for("node_expansion").max(1);
-        let outcome = search.step(slice_limit);
+        // Spec 12: "A provider shall stop at a documented safe point before exceeding a hard work limit." The job's
+        // budget (its context's `node_expansion`) and the budget left that the slice carries are hard limits; the
+        // slice's per-call limit (at least one) is spent only within them.
+        let unit = "node_expansion";
+        let total = ctx.budget.limit_for(unit);
+        let mut job_left = slice.remaining_for(unit);
+        if total > 0 {
+            let own = total.saturating_sub(search.expansions);
+            job_left = Some(job_left.map_or(own, |left| left.min(own)));
+        }
+        let per_call = slice.limit_for(unit).max(1);
+        let allowed = job_left.map_or(per_call, |left| per_call.min(left));
+        let before = search.expansions;
+        let outcome = search.step(allowed);
+        let left_after = job_left.map(|left| left.saturating_sub(search.expansions - before));
         let mut work = BTreeMap::new();
         work.insert("node_expansion".into(), search.expansions);
         match outcome {
@@ -734,10 +761,9 @@ impl DecisionProvider for GoapProvider {
                 Ok(r)
             }
             GoapOutcome::BudgetExhausted { .. } => {
-                let total_limit = ctx.budget.limit_for("node_expansion");
                 let mut r = DecisionResult::completed(ctx, &format!("res:goap:{job_id}"), ResultKind::Wait, Value::Null);
                 r.work_used = work;
-                if total_limit > 0 && search.expansions >= total_limit {
+                if left_after == Some(0) {
                     r.status = JobStatus::BudgetExhausted;
                     r.reason_code = "BUDGET_EXHAUSTED_NO_PROOF".into();
                 } else {
@@ -752,8 +778,8 @@ impl DecisionProvider for GoapProvider {
                         ("continuation", crate::protocol::messages::ADVANCE.into()),
                         ("executable_prefix", Value::List(Vec::new())),
                     ];
-                    if total_limit > 0 {
-                        progress.push(("remaining_budget", Value::Int(total_limit.saturating_sub(search.expansions) as i64)));
+                    if let Some(left) = left_after {
+                        progress.push(("remaining_budget", Value::Int(left as i64)));
                     }
                     r.proposal = Value::map(progress);
                 }
