@@ -56,6 +56,35 @@ pub enum JobTrigger {
     Event { event_type: String },
 }
 
+impl JobTrigger {
+    /// As data: one key naming the kind, `{"interval": n}`, `{"deadline": t}`, `{"unexpected_outcome": predicted}` or
+    /// `{"event": type}`.
+    pub fn to_value(&self) -> Value {
+        match self {
+            JobTrigger::Interval { every_ticks } => Value::map([("interval", Value::Int(*every_ticks))]),
+            JobTrigger::Deadline { tick } => Value::map([("deadline", Value::Int(*tick))]),
+            JobTrigger::UnexpectedOutcome { predicted } => Value::map([("unexpected_outcome", predicted.clone())]),
+            JobTrigger::Event { event_type } => Value::map([("event", event_type.as_str().into())]),
+        }
+    }
+
+    /// From `to_value`'s form; anything else is refused with `InvalidSchema`.
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let Some(m) = v.as_map().filter(|m| m.len() == 1) else {
+            return Err(bad(&format!("a trigger is one of interval, deadline, unexpected_outcome or event: {v:?}")));
+        };
+        let (kind, value) = m.iter().next().unwrap();
+        match (kind.as_str(), value) {
+            ("interval", Value::Int(n)) if *n >= 1 => Ok(JobTrigger::Interval { every_ticks: *n }),
+            ("interval", _) => Err(bad(&format!("an interval trigger is an integer of at least 1 tick, not {value:?}"))),
+            ("deadline", Value::Int(t)) => Ok(JobTrigger::Deadline { tick: *t }),
+            ("unexpected_outcome", predicted) => Ok(JobTrigger::UnexpectedOutcome { predicted: predicted.clone() }),
+            ("event", Value::Str(event_type)) => Ok(JobTrigger::Event { event_type: event_type.clone() }),
+            _ => Err(bad(&format!("not a trigger: {v:?}"))),
+        }
+    }
+}
+
 /// A queued decision job with its priority, schedule ticks, and triggers (spec 11.2, 12).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduledJob {
@@ -444,13 +473,67 @@ impl DecisionRuntime {
         Ok(true)
     }
 
-    /// Begins a job from `{provider_id, context}` as data (the NEXUS intent parameters) and returns its job id.
+    /// `decision.begin` as data: `{provider_id, context}` begins the job at once. With any of `triggers` (a list in
+    /// `JobTrigger::to_value`'s form), `priority` or `due_tick`, the job is scheduled instead, due at `due_tick` (the
+    /// context's logical tick when omitted), and runs when `decision.advance` steps the scheduler. Returns the job id.
     fn begin_from_parameters(&mut self, parameters: &Value) -> Result<String> {
         let provider_id = nexus::message::req_str(parameters, "provider_id")?;
         let ctx = DecisionContext::from_value(nexus::message::req(parameters, "context")?)?;
         let job_id = ctx.job_id.clone();
-        self.begin_job(&provider_id, ctx)?;
+        let triggers = match parameters.get("triggers") {
+            None | Some(Value::Null) => None,
+            Some(Value::List(items)) => Some(items.iter().map(JobTrigger::from_value).collect::<Result<Vec<_>>>()?),
+            Some(other) => return Err(bad(&format!("triggers must be a list of triggers, not {other:?}"))),
+        };
+        let int = |k: &str| -> Result<Option<i64>> {
+            match parameters.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Int(n)) => Ok(Some(*n)),
+                Some(other) => Err(bad(&format!("{k} must be an integer, not {other:?}"))),
+            }
+        };
+        let (priority, due_tick) = (int("priority")?, int("due_tick")?);
+        if triggers.is_none() && priority.is_none() && due_tick.is_none() {
+            self.begin_job(&provider_id, ctx)?;
+        } else {
+            let tick = ctx.logical_tick;
+            let job = ScheduledJob::new(&provider_id, ctx, priority.unwrap_or(0), due_tick.unwrap_or(tick), tick);
+            self.schedule_job(job.with_triggers(triggers.unwrap_or_default()))?;
+        }
         Ok(job_id)
+    }
+
+    /// `decision.advance` as data: `{job_id, budget}` advances that job by one slice; `{tick, max_jobs?, budget}`
+    /// steps the scheduler at `tick`, running up to `max_jobs` (default 1) due jobs. Returns the results.
+    fn advance_from_parameters(&mut self, parameters: &Value) -> Result<Vec<DecisionResult>> {
+        let budget = WorkBudget::from_value(nexus::message::req(parameters, "budget")?)?;
+        if let Some(job_id) = parameters.get("job_id") {
+            let job_id = job_id.as_str().ok_or_else(|| bad("job_id must be a string"))?;
+            return Ok(vec![self.advance_job(job_id, &budget)?]);
+        }
+        let tick = req_int(parameters, "tick")?;
+        let max_jobs = match parameters.get("max_jobs") {
+            None | Some(Value::Null) => 1,
+            Some(Value::Int(n)) if *n >= 0 => *n as usize,
+            Some(other) => return Err(bad(&format!("max_jobs must be a non-negative integer, not {other:?}"))),
+        };
+        self.step_scheduler(tick, max_jobs, &budget)
+    }
+
+    /// `decision.outcome` as data: `{provider_id, outcome_id, job_id?, subject_id?, outcome}`, delivered through
+    /// `deliver_outcome`. Returns whether it was applied (false: a repeated outcome id).
+    fn outcome_from_parameters(&mut self, parameters: &Value) -> Result<bool> {
+        let provider_id = req_str(parameters, "provider_id")?;
+        let outcome_id = req_str(parameters, "outcome_id")?;
+        let mut delivered = vec![("outcome", req(parameters, "outcome")?.clone())];
+        for k in ["job_id", "subject_id"] {
+            match parameters.get(k) {
+                None | Some(Value::Null) => {}
+                Some(Value::Str(v)) => delivered.push((k, v.as_str().into())),
+                Some(other) => return Err(bad(&format!("{k} must be a string, not {other:?}"))),
+            }
+        }
+        self.deliver_outcome(&provider_id, &outcome_id, &Value::map(delivered))
     }
 
     pub fn cancel_job(&mut self, job_id: &str) -> Result<()> {
@@ -1033,6 +1116,8 @@ impl nexus::Provider for DecisionRuntime {
                 ("providers", (insp.provider_count as i64).into()),
                 ("pending_jobs", (insp.pending_jobs as i64).into()),
                 ("completed_jobs", (insp.completed_jobs as i64).into()),
+                ("queue_depth", (insp.queue_depth as i64).into()),
+                ("oldest_job_age", insp.oldest_job_age.into()),
             ])],
         })
     }
@@ -1059,10 +1144,15 @@ impl nexus::Provider for DecisionRuntime {
                 source: "oracle:runtime".into(),
                 sequence: after + i as u64 + 1,
                 tick: 0,
-                event_type: "decision.completed".into(),
+                event_type: crate::protocol::messages::journal_event_type(t.status),
                 actor_id: Some(t.subject_id.clone()),
                 subject_ids: vec![t.subject_id.clone()],
-                payload: Value::map([("job_id", t.job_id.as_str().into()), ("result_id", t.result_id.as_str().into())]),
+                payload: Value::map([
+                    ("job_id", t.job_id.as_str().into()),
+                    ("result_id", t.result_id.as_str().into()),
+                    ("status", t.status.as_str().into()),
+                    ("reason_code", t.reason_code.as_str().into()),
+                ]),
                 cause_event_ids: vec![],
                 correlation_id: Some(t.job_id.clone()),
                 visibility: "public".into(),
@@ -1073,9 +1163,14 @@ impl nexus::Provider for DecisionRuntime {
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.get_frontier("oracle")? })
     }
 
-    /// A submitted intent begins a decision job: `action_type` `decision.begin` with `provider_id` and a
-    /// `context` (a `DecisionContext` as data). Anything else is refused with a receipt, not accepted and dropped.
+    /// A submitted intent is one of ORACLE's consumer-to-provider messages (spec 18), its `action_type` one of
+    /// `messages::BEGIN`, `messages::ADVANCE` or `messages::OUTCOME` and its parameters that message as data
+    /// (`begin_from_parameters`, `advance_from_parameters`, `outcome_from_parameters`). Begin is `accepted` with the
+    /// job id as `external_task_id`; advance is `completed` with the results under `details.oracle.results`; outcome
+    /// is `completed` with `details.oracle.applied`. A refusal is `rejected` with its code. Anything else is refused
+    /// `UNSUPPORTED` with a receipt, not accepted and dropped.
     fn submit(&mut self, intent: &nexus::Intent) -> Result<nexus::Receipt> {
+        use crate::protocol::messages;
         let hash = intent.payload_hash();
         if let Some((prev_hash, prev_rec)) = self.nexus_receipts.get(&intent.operation_id) {
             if prev_hash == &hash {
@@ -1084,23 +1179,33 @@ impl nexus::Provider for DecisionRuntime {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} reused with different payload", intent.operation_id)));
         }
         let mut r = nexus::Receipt::new(&intent.operation_id, nexus::Status::Rejected);
-        r.authority_revision = Some(format!("r{}", self.traces.len()));
-        if intent.action_type != crate::protocol::messages::BEGIN {
-            r.code = Some(ErrorCode::Unsupported);
-            r.message = format!("oracle begins decision jobs (decision.begin); not {}", intent.action_type);
-        } else {
-            match self.begin_from_parameters(&intent.parameters) {
-                Ok(job_id) => {
-                    r.status = nexus::Status::Accepted;
-                    r.external_task_id = Some(job_id.clone());
-                    r.message = format!("job {job_id} began");
-                }
-                Err(e) => {
-                    r.code = Some(e.code);
-                    r.message = e.message;
-                }
-            }
+        let outcome: Result<()> = match intent.action_type.as_str() {
+            messages::BEGIN => self.begin_from_parameters(&intent.parameters).map(|job_id| {
+                r.status = nexus::Status::Accepted;
+                r.message = format!("job {job_id} began");
+                r.external_task_id = Some(job_id);
+            }),
+            messages::ADVANCE => self.advance_from_parameters(&intent.parameters).map(|results| {
+                r.status = nexus::Status::Completed;
+                r.message = format!("{} result(s)", results.len());
+                r.details = Value::map([("oracle", Value::map([("results", Value::List(results.iter().map(DecisionResult::to_value).collect()))]))]);
+            }),
+            messages::OUTCOME => self.outcome_from_parameters(&intent.parameters).map(|applied| {
+                r.status = nexus::Status::Completed;
+                r.message = if applied { "outcome applied".into() } else { "outcome already applied".into() };
+                r.details = Value::map([("oracle", Value::map([("applied", Value::Bool(applied))]))]);
+            }),
+            other => Err(NexusError::new(
+                ErrorCode::Unsupported,
+                format!("oracle takes {}, {} and {}; not {other}", messages::BEGIN, messages::ADVANCE, messages::OUTCOME),
+            )),
+        };
+        if let Err(e) = outcome {
+            r.status = nexus::Status::Rejected;
+            r.code = Some(e.code);
+            r.message = e.message;
         }
+        r.authority_revision = Some(format!("r{}", self.traces.len()));
         self.nexus_receipts.insert(intent.operation_id.clone(), (hash, r.clone()));
         Ok(r)
     }
@@ -1139,7 +1244,24 @@ impl nexus::Provider for DecisionRuntime {
                     native.push(("result_kind", res.kind.as_str().into()));
                     native.push(("reason_code", res.reason_code.as_str().into()));
                 }
+                native.push(("outcome_confirmed", Value::Bool(self.is_outcome_confirmed(job_id))));
                 out.details = Value::map([("oracle", Value::map(native))]);
+            } else if let Some(q) = self.queue.iter().find(|q| q.context.job_id == *job_id) {
+                // Scheduled and not yet begun (spec 11: `queued`).
+                out.status = nexus::Status::Queued;
+                out.message = format!("job {job_id} queued, due at tick {}", q.due_tick);
+                out.details = Value::map([("oracle", Value::map([("job_status", JobStatus::Queued.as_str().into())]))]);
+            } else if let Some(t) = self.traces.iter().rev().find(|t| t.job_id == *job_id) {
+                // Left the queue without beginning: expired at its deadline, or cancelled as obsolete or stale.
+                out.status = match t.status {
+                    JobStatus::Expired => nexus::Status::Expired,
+                    _ => nexus::Status::Cancelled,
+                };
+                out.message = format!("job {job_id} {}", t.status.as_str());
+                out.details = Value::map([(
+                    "oracle",
+                    Value::map([("job_status", t.status.as_str().into()), ("reason_code", t.reason_code.as_str().into())]),
+                )]);
             }
         }
         Ok(out)
