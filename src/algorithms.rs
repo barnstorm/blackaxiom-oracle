@@ -670,7 +670,12 @@ fn goal_from_value(v: Option<&Value>) -> Result<Goal> {
     }
 }
 
-/// Resumable GOAP `DecisionProvider` (Phase 3 / D-14).
+/// The context schema `GoapProvider` declares: what a planning job's context holds, and how time and resource
+/// constraints enter it (a `clock` fact set to the logical tick, durations as Adds to it, a deadline as `AtMost(clock,
+/// tick)`; a resource as a fact spent by an Add with `min: 0`). Published in `schemas/goap_planning_context.md`.
+pub const GOAP_PLANNING_CONTEXT: &str = "oracle:goap_planning_context@1";
+
+/// Resumable GOAP `DecisionProvider` (Phase 3 / D-14). Its context is `GOAP_PLANNING_CONTEXT`.
 #[derive(Clone)]
 pub struct GoapProvider {
     desc: ProviderDescriptor,
@@ -683,6 +688,7 @@ impl GoapProvider {
         let mut desc = ProviderDescriptor::new(id, "1.0.0", &[DecisionStage::Planning])?;
         desc.resumable = true;
         desc.work_units = vec!["node_expansion".into()];
+        desc.context_schemas = vec![GOAP_PLANNING_CONTEXT.into()];
         Ok(GoapProvider { desc, actions, jobs: BTreeMap::new() })
     }
 }

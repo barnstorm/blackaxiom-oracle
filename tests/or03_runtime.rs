@@ -25,9 +25,11 @@ fn submit(rt: &mut DecisionRuntime, op: &str, ctx: &DecisionContext) -> nexus::R
 /// OR-03.T1 ("A fixture rejects a low-cost alternative that violates a deadline and selects a feasible
 /// alternative when one exists"), by composing the planner the library has (the correction: "Compose existing
 /// constraint, planning and arbitration providers. Define how time and resource constraints enter the decision
-/// context"). Time enters the context as data: the payload's initial state holds the clock at the context's
-/// logical tick, each alternative advances it by its duration (`Effect::Add`), and the deadline is a goal
-/// condition (`AtMost(clock, deadline)`); a resource the same way (`AtLeast` before, `Add` of a negative amount).
+/// context"). Time enters the context as data, as the published context schema says
+/// (`schemas/goap_planning_context.md`, `oracle:goap_planning_context@1`): the payload's initial state holds the clock
+/// at the context's logical tick, each alternative advances it by its duration (`Effect::Add`), and the deadline is a
+/// goal condition (`AtMost(clock, deadline)`); a resource the same way (`AtLeast` before, `Add` of a negative amount
+/// with `min: 0`).
 /// Three ways to deliver from tick 100: by cart (cost 1, 10 ticks), by courier (cost 4, 3 ticks, 2 coin) and by
 /// express (cost 9, 1 tick, 2 coin). Without a deadline the cart is chosen. With the deadline 105 the cart misses it
 /// and the courier, the cheapest alternative that meets it, is chosen. With the deadline 105 and 1 coin only the
@@ -171,4 +173,50 @@ fn typed_actions_given_as_data_in_the_context_plan_as_the_configured_ones_do() {
     let again = submit(&mut rt, "job:d:after", &job("job:d:after", Some(105), 5, as_data));
     assert_eq!(again.status, nexus::Status::Accepted, "{again:?}");
     assert_eq!(steps(&rt.advance_job("job:d:after", &WorkBudget::single("node_expansion", 100)).unwrap()), one("by_courier"));
+}
+
+/// OR-03, the correction: "Define how time and resource constraints enter the decision context" (GEN-06: the public
+/// contract documented). `GoapProvider` declares the context schema `oracle:goap_planning_context@1`, published in
+/// `schemas/goap_planning_context.md`; the README points to it. The document's example context is read from the
+/// document itself (its JSON block), begun through `submit` and advanced, and plans as the document says: `by_courier`
+/// at cost 4 (the cheaper cart misses the deadline); without the deadline `by_cart`; with 1 coin `PROVEN_INFEASIBLE`,
+/// the resource spent only by an Add with `min: 0` (no `at_least` precondition), as the schema allows.
+#[test]
+fn the_published_planning_context_example_plans_as_documented() {
+    let provider = GoapProvider::new("native:goap", vec![]).unwrap();
+    assert_eq!(oracle::provider::DecisionProvider::descriptor(&provider).context_schemas, vec![GOAP_PLANNING_CONTEXT.to_string()]);
+    assert_eq!(GOAP_PLANNING_CONTEXT, "oracle:goap_planning_context@1");
+    let doc = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/schemas/goap_planning_context.md")).unwrap();
+    assert!(doc.contains(GOAP_PLANNING_CONTEXT));
+    let readme = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).unwrap();
+    assert!(readme.contains("schemas/goap_planning_context.md"), "the README points to the schema");
+    let json = doc.split("```json").nth(1).and_then(|rest| rest.split("```").next()).expect("the document has an example");
+    let example = DecisionContext::from_value(&nexus::json::parse(json).unwrap()).unwrap();
+    for key in ["initial", "goal", "actions"] {
+        assert!(example.payload.get(key).is_some(), "the example fills {key}");
+    }
+
+    let mut rt = DecisionRuntime::new(8);
+    rt.register_provider(Box::new(provider)).unwrap();
+    let run = |rt: &mut DecisionRuntime, ctx: DecisionContext| {
+        assert_eq!(submit(rt, &ctx.job_id.clone(), &ctx).status, Status::Accepted);
+        rt.advance_job(&ctx.job_id, &WorkBudget::single("node_expansion", 100)).unwrap()
+    };
+    let documented = run(&mut rt, example.clone());
+    assert_eq!(documented.proposal.get("steps"), Some(&Value::List(vec!["by_courier".into()])));
+    assert_eq!(documented.proposal.get("cost"), Some(&Value::Int(4)));
+
+    let mut no_deadline = example.clone();
+    no_deadline.job_id = "job:deliver:any-time".into();
+    let goal = vec![Condition::Is("delivered".into(), true.into()).to_value()];
+    no_deadline.payload = Value::map([("initial", example.payload.get("initial").unwrap().clone()), ("goal", Value::List(goal)), ("actions", example.payload.get("actions").unwrap().clone())]);
+    assert_eq!(run(&mut rt, no_deadline).proposal.get("steps"), Some(&Value::List(vec!["by_cart".into()])));
+
+    let mut poor = example.clone();
+    poor.job_id = "job:deliver:poor".into();
+    let mut initial = example.payload.get("initial").and_then(Value::as_map).unwrap().clone();
+    initial.insert("coin".into(), Value::Int(1));
+    poor.payload = Value::map([("initial", Value::Map(initial)), ("goal", example.payload.get("goal").unwrap().clone()), ("actions", example.payload.get("actions").unwrap().clone())]);
+    let r = run(&mut rt, poor);
+    assert_eq!((r.kind, r.reason_code.as_str()), (ResultKind::NoDecision, "PROVEN_INFEASIBLE"));
 }
