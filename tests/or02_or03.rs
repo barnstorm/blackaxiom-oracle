@@ -839,3 +839,249 @@ fn or01_t3_typed_goap_minimum_cost_against_reference_search() {
     assert!(from_default >= 20, "plans whose Add starts from a declared default: {from_default}");
 }
 
+
+/// A two-stage gamble for the MCTS tests: the root player takes `risky` or `safe`, then chance (the rollout's own
+/// random pick) gives `lose` or `win`, and the game ends. `risky` ends at -2000 or 10000, `safe` at 1000 or 2000: the
+/// mean prefers `risky`, the worst outcome `safe`. A root action named in `refuse` is refused by the model.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Gamble {
+    choice: Option<String>,
+    won: Option<bool>,
+    refuse: Vec<String>,
+}
+
+impl Gamble {
+    fn new(refuse: &[&str]) -> Self {
+        Gamble { choice: None, won: None, refuse: refuse.iter().map(|s| s.to_string()).collect() }
+    }
+
+    fn truth(choice: &str) -> BTreeSet<i64> {
+        if choice == "risky" { BTreeSet::from([-2000, 10000]) } else { BTreeSet::from([1000, 2000]) }
+    }
+}
+
+impl HypotheticalModel for Gamble {
+    type Action = String;
+
+    fn describe_model(&self) -> oracle::model::ModelDescriptor {
+        oracle::model::ModelDescriptor {
+            id: "test:gamble".into(),
+            version: "1".into(),
+            capabilities: oracle::model::ModelCapabilities { branchable: true, reversible: false, stochastic: true, hidden_information: false },
+        }
+    }
+    fn current_player(&self) -> usize {
+        0
+    }
+    fn enumerate_actions(&self, _limit: usize) -> Vec<String> {
+        match (&self.choice, self.won) {
+            (None, _) => vec!["risky".into(), "safe".into()],
+            (Some(_), None) => vec!["lose".into(), "win".into()],
+            _ => vec![],
+        }
+    }
+    fn fork(&self, _tag: &str) -> Self {
+        self.clone()
+    }
+    fn apply(&mut self, action: &String) -> nexus::Result<()> {
+        match (&self.choice, self.won) {
+            (None, _) if self.refuse.contains(action) => Err(nexus::NexusError::new(nexus::ErrorCode::PreconditionFailed, format!("{action} refused"))),
+            (None, _) => {
+                self.choice = Some(action.clone());
+                Ok(())
+            }
+            (Some(_), None) => {
+                self.won = Some(action == "win");
+                Ok(())
+            }
+            _ => Err(nexus::NexusError::new(nexus::ErrorCode::InvalidTransition, "the game is over")),
+        }
+    }
+    fn observe(&self, _player: usize) -> Value {
+        Value::Null
+    }
+    fn evaluate(&self, _perspective: usize) -> i64 {
+        match (self.choice.as_deref(), self.won) {
+            (Some("risky"), Some(true)) => 10000,
+            (Some("risky"), Some(false)) => -2000,
+            (Some("safe"), Some(true)) => 2000,
+            (Some("safe"), Some(false)) => 1000,
+            _ => 0,
+        }
+    }
+    fn is_terminal(&self) -> bool {
+        self.won.is_some()
+    }
+}
+
+/// OR-02, the correction: "Define ... the treatment of incomplete results" (spec 16.1: "Return a best-known result only
+/// when a valid candidate exists"; "Every algorithm shall return a disposition that reflects the actual search
+/// result"). With no rollout, no root action is evaluated: `mcts_search` selects nothing, score 0, and says the budget
+/// was exhausted; the estimates' disposition is `BudgetExhausted`. With one rollout for two actions, the one evaluated
+/// is a best-known result and the budget is still exhausted. When the model refuses every root action there is no
+/// valid candidate: nothing is selected, the budget is not the reason (`budget_exhausted` false), the disposition is
+/// `NoValidCandidate` and each candidate is marked refused. When it refuses one, the other is evaluated and selected and
+/// the disposition is `Evaluated`. A model with no actions has no valid candidate either.
+#[test]
+fn mcts_selects_nothing_when_no_root_action_was_evaluated_and_says_why() {
+    let cards = || {
+        let mut m = CardGameModel::new(7, vec![10, 2], vec![2, 7], vec![]);
+        m.table_card = Some(5);
+        m
+    };
+    let none = mcts_search(&cards(), 1, 0);
+    assert_eq!((none.best_action.clone(), none.score, none.budget_exhausted), (None, 0, true), "{none:?}");
+    assert_eq!(mcts_estimates(&cards(), 1, 0).disposition, MctsDisposition::BudgetExhausted);
+    let one = mcts_search(&cards(), 1, 1);
+    assert_eq!((one.best_action.clone(), one.budget_exhausted), (Some(2), true), "the action evaluated is the best known: {one:?}");
+    let all = mcts_search(&cards(), 1, 2);
+    assert!(all.best_action.is_some() && !all.budget_exhausted);
+    assert_eq!(mcts_estimates(&cards(), 1, 2).disposition, MctsDisposition::Evaluated);
+
+    let refused = Gamble::new(&["risky", "safe"]);
+    let r = mcts_search(&refused, 1, 10);
+    assert_eq!((r.best_action.clone(), r.score, r.budget_exhausted), (None, 0, false), "{r:?}");
+    let est = mcts_estimates(&refused, 1, 10);
+    assert_eq!(est.disposition, MctsDisposition::NoValidCandidate);
+    assert!(est.candidates.iter().all(|c| c.refused && c.visits == 0 && c.mean.is_none()));
+    assert_eq!(mcts_search_with(&refused, 1, 10, RiskPolicy::WorstOutcome).best_action, None);
+
+    let half = Gamble::new(&["risky"]);
+    let r = mcts_search(&half, 1, 10);
+    assert_eq!((r.best_action.as_deref(), r.budget_exhausted), (Some("safe"), false));
+    let est = mcts_estimates(&half, 1, 10);
+    assert_eq!(est.disposition, MctsDisposition::Evaluated);
+    assert_eq!(est.candidates.iter().map(|c| (c.action.as_str(), c.refused)).collect::<Vec<_>>(), [("risky", true), ("safe", false)]);
+
+    let mut over = Gamble::new(&[]);
+    over.choice = Some("safe".into());
+    over.won = Some(true);
+    assert_eq!(mcts_estimates(&over, 1, 10).disposition, MctsDisposition::NoValidCandidate);
+    assert_eq!(mcts_search(&over, 1, 10).best_action, None);
+}
+
+/// OR-02, the correction: "Define ... risk evaluation" (OR-02.T1: "A decision fixture evaluates at least two actions with
+/// different outcome distributions"). Two actions, `risky` ending at -2000 or 10000 and `safe` at 1000 or 2000, read
+/// from the model; the rollouts observe exactly those distributions. Under the declared `Mean` policy `risky` is
+/// selected, its mean the score; under `WorstOutcome` (maximin over the observed outcomes) `safe` is, its worst outcome
+/// the score. `best()` is the mean's choice; the same seed gives the same choice under each policy.
+#[test]
+fn a_declared_risk_policy_can_select_differently_from_the_mean() {
+    let model = Gamble::new(&[]);
+    let est = mcts_estimates(&model, 11, 80);
+    for c in &est.candidates {
+        assert_eq!(c.outcomes.keys().copied().collect::<BTreeSet<_>>(), Gamble::truth(&c.action), "{}", c.action);
+    }
+    let risky = est.candidates.iter().find(|c| c.action == "risky").unwrap();
+    let safe = est.candidates.iter().find(|c| c.action == "safe").unwrap();
+    assert!(risky.mean > safe.mean, "{est:?}");
+    assert_eq!((risky.value(RiskPolicy::WorstOutcome), safe.value(RiskPolicy::WorstOutcome)), (Some(-2000), Some(1000)));
+
+    let neutral = mcts_search_with(&model, 11, 80, RiskPolicy::Mean);
+    let averse = mcts_search_with(&model, 11, 80, RiskPolicy::WorstOutcome);
+    assert_eq!((neutral.best_action.as_deref(), neutral.score), (Some("risky"), risky.mean.unwrap()));
+    assert_eq!((averse.best_action.as_deref(), averse.score), (Some("safe"), 1000));
+    assert_eq!(mcts_search(&model, 11, 80), neutral);
+    assert_eq!(est.best().map(|c| c.action.as_str()), Some("risky"));
+    assert_eq!(est.best_by(RiskPolicy::WorstOutcome).map(|c| c.action.as_str()), Some("safe"));
+    assert_eq!(mcts_search_with(&model, 11, 80, RiskPolicy::WorstOutcome), averse);
+    assert_eq!(RiskPolicy::parse("worst_outcome").unwrap(), RiskPolicy::WorstOutcome);
+    assert!(RiskPolicy::parse("best_case").is_err());
+}
+
+fn mcts_intent(op: &str, action_type: &str, parameters: Value) -> nexus::Intent {
+    nexus::Intent {
+        operation_id: op.into(),
+        issuer_id: "host:test".into(),
+        actor_ref: None,
+        action_type: action_type.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: None,
+        parameters,
+    }
+}
+
+/// OR-02 through the decision contract (spec 16: "Each module shall expose a direct library API and an optional
+/// decision-provider adapter"; spec 28.5: "Verify identical algorithm results for equivalent input supplied through the
+/// provider adapter"). `MctsProvider` is registered with a host function that builds the card fixture from the job's
+/// context, and the job is begun and advanced through `nexus::Provider::submit` (`decision.begin`, `decision.advance`):
+/// the result carries the same estimates as `mcts_estimates` called directly on the same model with the context's seed
+/// and the slice's rollouts, proposes the same best action with the same score, and spends that many rollouts. A
+/// declared `worst_outcome` policy in the context selects `safe` on the gamble where the mean selects `risky`. A slice of
+/// one rollout gives a best-known proposal marked incomplete and the job reads `budget_exhausted`; a slice of none
+/// gives no decision, budget exhausted; a model that refuses every action gives no decision, `NO_VALID_CANDIDATE`; an
+/// unknown policy is refused at begin.
+#[test]
+fn the_mcts_provider_through_the_contract_returns_the_estimates_of_the_direct_call() {
+    use nexus::{ErrorCode, Provider, Status};
+    use oracle::runtime::DecisionRuntime;
+    let cards = |ctx: &DecisionContext| -> nexus::Result<CardGameModel> {
+        let hand = |k: &str| ctx.payload.get(k).and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(Value::as_int).collect::<Vec<_>>();
+        let mut m = CardGameModel::new(7, hand("mine"), hand("theirs"), vec![]);
+        m.table_card = ctx.payload.get("table").and_then(Value::as_int);
+        Ok(m)
+    };
+    let gamble = |ctx: &DecisionContext| -> nexus::Result<Gamble> {
+        let refuse: Vec<&str> = ctx.payload.get("refuse").and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
+        Ok(Gamble::new(&refuse))
+    };
+    let mut rt = DecisionRuntime::new(9);
+    let card_provider = MctsProvider::new("native:mcts_cards", cards, |a: &i64| Value::Int(*a)).unwrap();
+    rt.register_provider(Box::new(card_provider.clone())).unwrap();
+    rt.register_provider(Box::new(MctsProvider::new("native:mcts_gamble", gamble, |a: &String| Value::from(a.as_str())).unwrap())).unwrap();
+
+    let run = |rt: &mut DecisionRuntime, provider: &str, job: &str, payload: Value, rollouts: i64| -> (nexus::Receipt, Value) {
+        let mut ctx = DecisionContext::new(job, "agent:1", DecisionStage::ActionSelection, 1, 1);
+        ctx.random_seed = 99;
+        ctx.payload = payload;
+        let begun = rt.submit(&mcts_intent(&format!("op:begin:{job}"), messages::BEGIN, Value::map([("provider_id", provider.into()), ("context", ctx.to_value())]))).unwrap();
+        if begun.status != Status::Accepted {
+            return (begun, Value::Null);
+        }
+        let adv = rt
+            .submit(&mcts_intent(&format!("op:adv:{job}"), messages::ADVANCE, Value::map([("job_id", job.into()), ("budget", Value::map([("rollout", Value::Int(rollouts))]))])))
+            .unwrap();
+        assert_eq!(adv.status, Status::Completed, "{adv:?}");
+        let result = adv.details.get("oracle").and_then(|o| o.get("results")).and_then(Value::as_list).unwrap()[0].clone();
+        (rt.status(&format!("op:begin:{job}")).unwrap(), result)
+    };
+    let field = |r: &Value, k: &str| r.get(k).cloned().unwrap_or(Value::Null);
+    let proposal = |r: &Value, k: &str| r.get("proposal").and_then(|p| p.get(k)).cloned().unwrap_or(Value::Null);
+
+    // The same estimates as the direct call.
+    let payload = Value::map([("mine", Value::List(vec![10.into(), 2.into()])), ("theirs", Value::List(vec![2.into(), 7.into()])), ("table", Value::Int(5))]);
+    let (receipt, result) = run(&mut rt, "native:mcts_cards", "job:cards", payload.clone(), 60);
+    let mut ctx = DecisionContext::new("job:direct", "agent:1", DecisionStage::ActionSelection, 1, 1);
+    ctx.payload = payload;
+    let direct_model = cards(&ctx).unwrap();
+    let direct = mcts_estimates(&direct_model, 99, 60);
+    assert_eq!(receipt.status, Status::Completed);
+    assert_eq!(field(&result, "kind"), Value::from("action_proposal"));
+    assert_eq!(proposal(&result, "estimates"), card_provider.estimates_to_value(&direct), "the provider's estimates are the direct call's");
+    assert_eq!(proposal(&result, "action"), Value::Int(direct.best().unwrap().action));
+    assert_eq!(proposal(&result, "disposition"), Value::from("evaluated"));
+    let search = mcts_search(&direct_model, 99, 60);
+    assert_eq!(result.get("score").and_then(|s| s.get("value")), Some(&Value::Int(search.score)));
+    assert_eq!(result.get("work_used").and_then(|w| w.get("rollout")), Some(&Value::Int(60)));
+
+    // A declared risk policy, through the context.
+    let (_, neutral) = run(&mut rt, "native:mcts_gamble", "job:mean", Value::map([]), 80);
+    let (_, averse) = run(&mut rt, "native:mcts_gamble", "job:worst", Value::map([("risk_policy", "worst_outcome".into())]), 80);
+    assert_eq!((proposal(&neutral, "action"), proposal(&averse, "action")), (Value::from("risky"), Value::from("safe")));
+    assert_eq!(proposal(&averse, "risk_policy"), Value::from("worst_outcome"));
+
+    // Incomplete results, and no valid candidate.
+    let (receipt, short) = run(&mut rt, "native:mcts_gamble", "job:short", Value::map([]), 1);
+    assert_eq!((field(&short, "status"), field(&short, "reason_code")), (Value::from("budget_exhausted"), Value::from("BUDGET_EXHAUSTED_BEST_KNOWN")));
+    assert_eq!((proposal(&short, "action"), proposal(&short, "complete")), (Value::from("risky"), Value::Bool(false)));
+    assert_eq!((receipt.status, receipt.code), (Status::Failed, Some(ErrorCode::WorkLimitReached)));
+    let (_, empty) = run(&mut rt, "native:mcts_gamble", "job:empty", Value::map([]), 0);
+    assert_eq!((field(&empty, "status"), field(&empty, "kind"), field(&empty, "reason_code")), (Value::from("budget_exhausted"), Value::from("no_decision"), Value::from("BUDGET_EXHAUSTED_NO_CANDIDATE")));
+    let (receipt, refused) = run(&mut rt, "native:mcts_gamble", "job:refused", Value::map([("refuse", Value::List(vec!["risky".into(), "safe".into()]))]), 10);
+    assert_eq!((field(&refused, "status"), field(&refused, "kind"), field(&refused, "reason_code")), (Value::from("completed"), Value::from("no_decision"), Value::from("NO_VALID_CANDIDATE")));
+    assert_eq!(receipt.status, Status::Completed);
+    let (bad, _) = run(&mut rt, "native:mcts_gamble", "job:bad", Value::map([("risk_policy", "best_case".into())]), 10);
+    assert_eq!((bad.status, bad.code), (Status::Rejected, Some(ErrorCode::InvalidSchema)));
+}

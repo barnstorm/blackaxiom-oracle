@@ -1068,7 +1068,8 @@ pub fn alpha_beta<M: HypotheticalModel>(model: &M, max_depth: u32, node_budget: 
 /// One root action's estimate and visit statistics from `mcts_estimates` (spec 16: MCTS gives "Candidate
 /// estimates and visit statistics"). `outcomes` is the distribution the rollouts observed: each evaluated outcome,
 /// from the root player's perspective, with the number of rollouts that ended in it. `mean` is the integer mean of
-/// those outcomes (rounded toward zero), `None` when the action was never evaluated.
+/// those outcomes (rounded toward zero), `None` when the action was never evaluated. `refused` is true when the model
+/// refused the action at the root (it is then never evaluated).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CandidateEstimate<A> {
     pub action: A,
@@ -1076,27 +1077,96 @@ pub struct CandidateEstimate<A> {
     pub total: i64,
     pub mean: Option<i64>,
     pub outcomes: BTreeMap<i64, u64>,
+    pub refused: bool,
 }
 
-/// Every root action's estimate, in the model's enumeration order, and the rollouts spent.
+impl<A> CandidateEstimate<A> {
+    /// The candidate's value under `policy`, `None` when it was never evaluated.
+    pub fn value(&self, policy: RiskPolicy) -> Option<i64> {
+        match policy {
+            RiskPolicy::Mean => self.mean,
+            RiskPolicy::WorstOutcome => self.outcomes.keys().next().copied(),
+        }
+    }
+}
+
+/// How the estimates of uncertain alternatives are compared (OR-02, the correction: "Define work limits, risk
+/// evaluation and the treatment of incomplete results"). Declared by the caller; neither is a scoring formula of the
+/// model's, both read only the outcome distribution the rollouts observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RiskPolicy {
+    /// Risk-neutral: the highest mean outcome.
+    Mean,
+    /// Risk-averse: the highest worst observed outcome (maximin over the observed distribution).
+    WorstOutcome,
+}
+
+impl RiskPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RiskPolicy::Mean => "mean",
+            RiskPolicy::WorstOutcome => "worst_outcome",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "mean" => Ok(RiskPolicy::Mean),
+            "worst_outcome" => Ok(RiskPolicy::WorstOutcome),
+            other => Err(bad(&format!("unknown risk policy {other:?} (mean or worst_outcome)"))),
+        }
+    }
+}
+
+/// What an MCTS evaluation established (spec 16.1: "Every algorithm shall return a disposition that reflects the
+/// actual search result"; "Return a best-known result only when a valid candidate exists").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MctsDisposition {
+    /// Every root action was evaluated, or refused by the model, and at least one was evaluated.
+    Evaluated,
+    /// The rollouts ran out before every root action the model takes was evaluated: the estimates are incomplete; a
+    /// best-known candidate exists only if some action was evaluated.
+    BudgetExhausted,
+    /// No root action can be evaluated: the model has none, or refuses every one. There is no candidate.
+    NoValidCandidate,
+}
+
+impl MctsDisposition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MctsDisposition::Evaluated => "evaluated",
+            MctsDisposition::BudgetExhausted => "budget_exhausted",
+            MctsDisposition::NoValidCandidate => "no_valid_candidate",
+        }
+    }
+}
+
+/// Every root action's estimate, in the model's enumeration order, the rollouts spent and the disposition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MctsEstimates<A> {
     pub candidates: Vec<CandidateEstimate<A>>,
     pub rollouts: u64,
+    pub disposition: MctsDisposition,
 }
 
 impl<A: Clone> MctsEstimates<A> {
     /// The candidate with the highest mean; the first in enumeration order on a tie.
     pub fn best(&self) -> Option<&CandidateEstimate<A>> {
-        let mut best: Option<&CandidateEstimate<A>> = None;
+        self.best_by(RiskPolicy::Mean)
+    }
+
+    /// The evaluated candidate with the highest value under `policy`; the first in enumeration order on a tie. `None`
+    /// when no candidate was evaluated: a best-known result only when a valid candidate exists.
+    pub fn best_by(&self, policy: RiskPolicy) -> Option<&CandidateEstimate<A>> {
+        let mut best: Option<(&CandidateEstimate<A>, i64)> = None;
         for c in &self.candidates {
-            if let Some(mean) = c.mean {
-                if best.and_then(|b| b.mean).map_or(true, |b| mean > b) {
-                    best = Some(c);
+            if let Some(v) = c.value(policy) {
+                if best.map_or(true, |(_, b)| v > b) {
+                    best = Some((c, v));
                 }
             }
         }
-        best
+        best.map(|(c, _)| c)
     }
 }
 
@@ -1105,17 +1175,19 @@ impl<A: Clone> MctsEstimates<A> {
 /// share of `rollouts`. Expansion: the chosen root action applied to a fork of the model. Simulation: random
 /// legal moves drawn from the search's own `BranchRng` (never the model's or a live stream), up to 32 moves or a
 /// terminal state. Backup: the final state's evaluation for the root player is added to that action's total and
-/// its outcome distribution. A root action the model refuses is not evaluated (its rollout is spent). The model
-/// is never mutated: every rollout runs on a fork.
+/// its outcome distribution. A root action the model refuses is marked `refused` and not evaluated (its rollout is
+/// spent). Work limit: `rollouts`, the number of rollouts, each one root action. The model is never mutated: every
+/// rollout runs on a fork. The disposition says whether every action was evaluated, the rollouts ran out first, or
+/// no action can be evaluated.
 pub fn mcts_estimates<M: HypotheticalModel>(model: &M, seed: u64, rollouts: u64) -> MctsEstimates<M::Action> {
     let root_player = model.current_player();
     let actions = model.enumerate_actions(64);
     let mut candidates: Vec<CandidateEstimate<M::Action>> = actions
         .iter()
-        .map(|a| CandidateEstimate { action: a.clone(), visits: 0, total: 0, mean: None, outcomes: BTreeMap::new() })
+        .map(|a| CandidateEstimate { action: a.clone(), visits: 0, total: 0, mean: None, outcomes: BTreeMap::new(), refused: false })
         .collect();
     if actions.is_empty() {
-        return MctsEstimates { candidates, rollouts: 0 };
+        return MctsEstimates { candidates, rollouts: 0, disposition: MctsDisposition::NoValidCandidate };
     }
     let mut rng = BranchRng::seeded(seed, "mcts_root");
 
@@ -1123,6 +1195,7 @@ pub fn mcts_estimates<M: HypotheticalModel>(model: &M, seed: u64, rollouts: u64)
         let idx = (iter as usize) % actions.len();
         let mut sim = model.fork(&format!("mcts:{iter}"));
         if sim.apply(&actions[idx]).is_err() {
+            candidates[idx].refused = true;
             continue;
         }
         let mut steps = 0;
@@ -1148,29 +1221,172 @@ pub fn mcts_estimates<M: HypotheticalModel>(model: &M, seed: u64, rollouts: u64)
             c.mean = Some(c.total / c.visits as i64);
         }
     }
-    MctsEstimates { candidates, rollouts }
+    let disposition = if candidates.iter().all(|c| c.refused) {
+        MctsDisposition::NoValidCandidate
+    } else if candidates.iter().any(|c| !c.refused && c.visits == 0) {
+        MctsDisposition::BudgetExhausted
+    } else {
+        MctsDisposition::Evaluated
+    };
+    MctsEstimates { candidates, rollouts, disposition }
 }
 
-/// The best root action by `mcts_estimates`, with its mean as the score.
+/// The best root action by `mcts_estimates` under the mean, with its mean as the score.
 pub fn mcts_search<M: HypotheticalModel>(model: &M, seed: u64, rollouts: u64) -> SearchResult<M::Action> {
+    mcts_search_with(model, seed, rollouts, RiskPolicy::Mean)
+}
+
+/// The best root action by `mcts_estimates` under `policy`, with its value as the score. `best_action` is `None` when
+/// no root action was evaluated (spec 16.1: "Return a best-known result only when a valid candidate exists"), with
+/// score 0; `budget_exhausted` is true when the rollouts ran out before every root action the model takes was
+/// evaluated, so `None` with `budget_exhausted` false means no action can be evaluated at all.
+pub fn mcts_search_with<M: HypotheticalModel>(model: &M, seed: u64, rollouts: u64, policy: RiskPolicy) -> SearchResult<M::Action> {
     let estimates = mcts_estimates(model, seed, rollouts);
-    if estimates.candidates.is_empty() {
-        return SearchResult { best_action: None, score: 0, nodes_visited: 0, budget_exhausted: false };
+    let best = estimates.best_by(policy);
+    SearchResult {
+        best_action: best.map(|c| c.action.clone()),
+        score: best.and_then(|c| c.value(policy)).unwrap_or(0),
+        nodes_visited: estimates.rollouts,
+        budget_exhausted: estimates.disposition == MctsDisposition::BudgetExhausted,
     }
-    match estimates.best() {
-        Some(best) => SearchResult {
-            best_action: Some(best.action.clone()),
-            score: best.mean.unwrap_or(0),
-            nodes_visited: rollouts,
-            budget_exhausted: false,
-        },
-        // No root action could be evaluated: the first action and the lowest score, as before.
-        None => SearchResult {
-            best_action: Some(estimates.candidates[0].action.clone()),
-            score: i64::MIN,
-            nodes_visited: rollouts,
-            budget_exhausted: false,
-        },
+}
+
+type ModelBuilder<M> = std::sync::Arc<dyn Fn(&DecisionContext) -> Result<M> + Send + Sync>;
+type ActionEncoder<A> = std::sync::Arc<dyn Fn(&A) -> Value + Send + Sync>;
+
+/// MCTS as a `DecisionProvider` (spec 16: "Each module shall expose a direct library API and an optional
+/// decision-provider adapter"; spec 28.5: "Verify identical algorithm results for equivalent input supplied through
+/// the provider adapter"). The host gives the provider two functions: one builds the job's model from its context (the
+/// host's own model, or a `ProviderModel` read from a world), and one writes a model action as data. At `begin` the
+/// model is built, so a context the host cannot model is refused there, and `payload.risk_policy` (`mean`, the default,
+/// or `worst_outcome`) is read. The first `advance` runs `mcts_estimates` with the context's `random_seed` and as many
+/// rollouts as the slice allows (work unit `rollout`, `WorkBudget::allowed_for`), and the job's result is:
+/// - every action evaluated: `completed`, an `action_proposal` `{action, risk_policy, disposition, estimates}`, reason
+///   `BEST_ESTIMATE`, the score the best action's value (scale `oracle:mcts_mean@1` or `oracle:mcts_worst_outcome@1`);
+/// - the rollouts ran out first: `budget_exhausted`, with the best-known proposal if an action was evaluated (reason
+///   `BUDGET_EXHAUSTED_BEST_KNOWN`, `complete` false) and `no_decision` if none was (`BUDGET_EXHAUSTED_NO_CANDIDATE`);
+/// - no action can be evaluated: `completed`, `no_decision`, reason `NO_VALID_CANDIDATE`.
+/// Each estimate is `{action, visits, total, mean, refused, outcomes: [{value, count}]}`. The evaluation is one-shot:
+/// a later `advance` returns the same result and spends nothing more.
+pub struct MctsProvider<M: HypotheticalModel> {
+    desc: ProviderDescriptor,
+    build: ModelBuilder<M>,
+    encode: ActionEncoder<M::Action>,
+    jobs: BTreeMap<String, (DecisionContext, M, RiskPolicy, Option<DecisionResult>)>,
+}
+
+impl<M: HypotheticalModel> Clone for MctsProvider<M> {
+    fn clone(&self) -> Self {
+        MctsProvider { desc: self.desc.clone(), build: self.build.clone(), encode: self.encode.clone(), jobs: self.jobs.clone() }
+    }
+}
+
+impl<M: HypotheticalModel> MctsProvider<M> {
+    pub fn new(
+        id: &str,
+        build: impl Fn(&DecisionContext) -> Result<M> + Send + Sync + 'static,
+        encode: impl Fn(&M::Action) -> Value + Send + Sync + 'static,
+    ) -> Result<Self> {
+        let mut desc = ProviderDescriptor::new(id, "1.0.0", &[DecisionStage::Evaluation, DecisionStage::ActionSelection])?;
+        desc.work_units = vec!["rollout".into()];
+        Ok(MctsProvider { desc, build: std::sync::Arc::new(build), encode: std::sync::Arc::new(encode), jobs: BTreeMap::new() })
+    }
+
+    /// The estimates as data, in the form the provider's results carry.
+    pub fn estimates_to_value(&self, estimates: &MctsEstimates<M::Action>) -> Value {
+        Value::List(
+            estimates
+                .candidates
+                .iter()
+                .map(|c| {
+                    Value::map([
+                        ("action", (self.encode)(&c.action)),
+                        ("visits", Value::Int(c.visits as i64)),
+                        ("total", Value::Int(c.total)),
+                        ("mean", c.mean.map_or(Value::Null, Value::Int)),
+                        ("refused", Value::Bool(c.refused)),
+                        (
+                            "outcomes",
+                            Value::List(c.outcomes.iter().map(|(v, n)| Value::map([("value", Value::Int(*v)), ("count", Value::Int(*n as i64))])).collect()),
+                        ),
+                    ])
+                })
+                .collect(),
+        )
+    }
+}
+
+impl<M: HypotheticalModel + 'static> DecisionProvider for MctsProvider<M> {
+    fn descriptor(&self) -> ProviderDescriptor {
+        self.desc.clone()
+    }
+
+    fn begin(&mut self, ctx: &DecisionContext) -> Result<()> {
+        let policy = match ctx.payload.get("risk_policy") {
+            None | Some(Value::Null) => RiskPolicy::Mean,
+            Some(Value::Str(p)) => RiskPolicy::parse(p)?,
+            Some(other) => return Err(bad(&format!("risk_policy must be mean or worst_outcome, not {other:?}"))),
+        };
+        let model = (self.build)(ctx)?;
+        self.jobs.insert(ctx.job_id.clone(), (ctx.clone(), model, policy, None));
+        Ok(())
+    }
+
+    fn advance(&mut self, job_id: &str, slice: &WorkBudget) -> Result<DecisionResult> {
+        let (ctx, model, policy, done) = self
+            .jobs
+            .get(job_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown job {job_id}")))?;
+        if let Some(r) = done {
+            return Ok(r.clone());
+        }
+        let policy = *policy;
+        let est = mcts_estimates(model, ctx.random_seed, slice.allowed_for("rollout"));
+        let result_id = format!("res:mcts:{job_id}");
+        let best = est.best_by(policy);
+        let proposal = |complete: bool, best: &CandidateEstimate<M::Action>| {
+            Value::map([
+                ("action", (self.encode)(&best.action)),
+                ("risk_policy", policy.as_str().into()),
+                ("disposition", est.disposition.as_str().into()),
+                ("complete", Value::Bool(complete)),
+                ("estimates", self.estimates_to_value(&est)),
+            ])
+        };
+        let mut r = match (est.disposition, best) {
+            (MctsDisposition::NoValidCandidate, _) => DecisionResult::no_decision(ctx, &result_id, "NO_VALID_CANDIDATE"),
+            (MctsDisposition::Evaluated, Some(b)) => {
+                let mut r = DecisionResult::completed(ctx, &result_id, ResultKind::ActionProposal, proposal(true, b));
+                r.reason_code = "BEST_ESTIMATE".into();
+                r
+            }
+            (_, Some(b)) => {
+                let mut r = DecisionResult::completed(ctx, &result_id, ResultKind::ActionProposal, proposal(false, b));
+                r.status = JobStatus::BudgetExhausted;
+                r.reason_code = "BUDGET_EXHAUSTED_BEST_KNOWN".into();
+                r
+            }
+            (_, None) => {
+                let mut r = DecisionResult::no_decision(ctx, &result_id, "BUDGET_EXHAUSTED_NO_CANDIDATE");
+                r.status = JobStatus::BudgetExhausted;
+                r
+            }
+        };
+        if let Some(b) = best {
+            r.score = b.value(policy).map(|v| Score { scale: format!("oracle:mcts_{}@1", policy.as_str()), value: v });
+        }
+        r.work_used = BTreeMap::from([("rollout".to_string(), est.rollouts)]);
+        self.jobs.get_mut(job_id).unwrap().3 = Some(r.clone());
+        Ok(r)
+    }
+
+    fn cancel(&mut self, job_id: &str) -> Result<()> {
+        self.jobs.remove(job_id);
+        Ok(())
+    }
+
+    fn boxed_clone(&self) -> Box<dyn DecisionProvider> {
+        Box::new(self.clone())
     }
 }
 
