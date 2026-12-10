@@ -209,6 +209,12 @@ fn competing_proposals_do_not_exceed_the_resource_budget_and_the_result_names_th
     assert_eq!(reason(&out, "res:group-clash"), Some("EXCLUSIVE_GROUP_CONFLICT"));
     assert_eq!(out.selected.len() + out.rejected.len(), CLAIMS.len(), "every proposal is accounted for once");
     assert_eq!(arbiter.available_resources, BTreeMap::from([("gold".into(), 5)]), "the budget is spent per outcome");
+    // Each rejection names the selected claims it is incompatible with: the holder of the scope, the holder of the
+    // group, and the selected claims that took the gold it needed.
+    let with = |id: &str| out.rejected.iter().find(|r| r.result_id == id).map(|r| r.conflicts_with.clone()).unwrap();
+    assert_eq!(with("res:scope-clash"), ["res:keep-high"]);
+    assert_eq!(with("res:group-clash"), ["res:group-first"]);
+    assert_eq!(with("res:over-budget"), ["res:group-first", "res:keep-high"]);
 
     // Control: with 8 gold the proposal that was over budget is selected; the two conflicts stay.
     let mut roomy = Arbiter::new(ArbitrationPolicy::PriorityWithCommitment);
