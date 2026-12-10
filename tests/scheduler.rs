@@ -283,3 +283,34 @@ fn jobs_are_fair_across_subjects_and_their_age_is_reported() {
     let _ = rt.step_scheduler(29, 2, &WorkBudget::single("candidate_evaluation", 10)).unwrap();
     assert!(rt.traces().iter().any(|t| t.job_id == "job:dl:1" && t.status == JobStatus::Expired));
 }
+
+/// OR-02.T3 ("An unexpected confirmed outcome causes reevaluation") when the first delivery fails (spec 18: "A repeated
+/// outcome notification shall not apply an adaptation twice"; spec 26, queue overflow: "retain required outcome
+/// records"). A delivery addressed to a provider that is not registered is refused with `UNKNOWN_REFERENCE` and
+/// records nothing: the outcome is not confirmed and nothing is queued. Delivered again, correctly addressed, it is
+/// not taken for a duplicate: it is applied once, confirmed, and queues the reevaluation; a third delivery is the
+/// duplicate.
+#[test]
+fn a_failed_outcome_delivery_is_not_taken_for_a_duplicate_when_it_is_retried() {
+    let mut rt = DecisionRuntime::new(15);
+    rt.register_provider(Box::new(action_provider("host:nav"))).unwrap();
+    let ctx = DecisionContext::new("job:retry:1", "agent.1", DecisionStage::ActionSelection, 1, 1);
+    rt.schedule_job(ScheduledJob::new("host:nav", ctx, 10, 1, 1).with_trigger(JobTrigger::UnexpectedOutcome { predicted: "reached_market".into() }))
+        .unwrap();
+    rt.step_scheduler(1, 1, &WorkBudget::single("candidate_evaluation", 10)).unwrap();
+    let blocked = Value::map([("job_id", "job:retry:1".into()), ("subject_id", "agent.1".into()), ("outcome", "blocked".into())]);
+
+    let err = rt.deliver_outcome("host:missing", "out:retry", &blocked).unwrap_err();
+    assert_eq!(err.code, ErrorCode::UnknownReference);
+    assert!(!rt.is_outcome_confirmed("job:retry:1"));
+    assert_eq!(rt.queue_depth(), 0);
+
+    assert!(rt.deliver_outcome("host:nav", "out:retry", &blocked).unwrap(), "the retry is applied, not taken for a duplicate");
+    assert!(rt.is_outcome_confirmed("job:retry:1"));
+    assert_eq!(rt.confirmed_outcomes().len(), 1);
+    assert_eq!(rt.queue_depth(), 1, "the unexpected outcome queues the reevaluation");
+    assert!(!rt.deliver_outcome("host:nav", "out:retry", &blocked).unwrap(), "a third delivery is the duplicate");
+    assert_eq!(rt.queue_depth(), 1);
+    let reeval = rt.step_scheduler(2, 1, &WorkBudget::single("candidate_evaluation", 10)).unwrap();
+    assert_eq!(reeval[0].proposal.get("action").and_then(Value::as_str), Some("take_detour"));
+}

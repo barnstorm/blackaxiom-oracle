@@ -469,8 +469,9 @@ impl DecisionRuntime {
     }
 
     pub fn deliver_outcome(&mut self, provider_id: &str, outcome_id: &str, outcome: &Value) -> Result<bool> {
-        // Repeated outcome notification must not apply adaptation twice (spec 18).
-        if !self.applied_outcomes.insert(outcome_id.into()) {
+        // Repeated outcome notification must not apply adaptation twice (spec 18). The id is recorded as applied only
+        // once the provider has taken the outcome, so a delivery that fails is retried, not dropped as a duplicate.
+        if self.applied_outcomes.contains(outcome_id) {
             return Ok(false);
         }
         let reg = self
@@ -478,6 +479,7 @@ impl DecisionRuntime {
             .get_mut(provider_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))?;
         reg.provider.on_outcome(outcome_id, outcome)?;
+        self.applied_outcomes.insert(outcome_id.into());
 
         // Record confirmed outcome separately from any proposed/predicted result (spec 10, OR-02.T3).
         let job_id_hint = outcome.get("job_id").and_then(Value::as_str).map(str::to_string);
