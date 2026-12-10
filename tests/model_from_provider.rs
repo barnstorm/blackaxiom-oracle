@@ -357,3 +357,46 @@ fn a_hidden_fact_enters_the_model_only_for_an_authorized_observer_and_unknowns_o
     assert_eq!(model.evaluate(0), 10_000, "the objective is the sample");
     assert_eq!(world.draws.get(), 0);
 }
+
+/// OR-02.T2 on a model derived from permitted facts: "Identical permitted inputs and a fixed seed reproduce the
+/// selected result. Branch evaluation does not change authoritative state or its random stream." (spec 15.1: "Chance
+/// outcomes shall use the job's private random stream. Hypothetical sampling shall not advance the live world's random
+/// stream"; spec 19: "Use stable iteration order and independent random streams"). Two models are built from the same
+/// world, observer, frontier and assumptions; a seeded search over each gives the same estimates for every action
+/// (visits, outcome distribution, mean) and the same selected action, `buy`, whose outcomes differ from `sell`'s.
+/// Each model is unchanged by the search (its hash and its own stream), and the world is unchanged: its facts, its
+/// frontier, its draws, and no query after the two builds.
+#[test]
+fn identical_permitted_inputs_and_a_fixed_seed_reproduce_the_selected_result() {
+    let world = sample_world();
+    let observer = Observer::scoped("agent.1", &["public"]);
+    let frontier = world.get_frontier("world").unwrap();
+    let facts_before = world.facts.clone();
+    let change = |id: &str, delta: i64| ProviderAction {
+        id: id.into(),
+        subject: "market".into(),
+        predicate: "grain".into(),
+        change: FactChange::Add { delta, min: Some(0), max: Some(20) },
+    };
+    let assumptions = Assumptions::new(31).with_action(change("buy", 3)).with_action(change("sell", -2)).with_objective("market", "grain").with_max_steps(3);
+    let first = ProviderModel::from_permitted(&world, &observer, &frontier, &assumptions).unwrap();
+    let second = ProviderModel::from_permitted(&world, &observer, &frontier, &assumptions).unwrap();
+    assert_eq!(first.hash(), second.hash());
+    let (hash, rng) = (first.hash(), first.rng.clone());
+
+    let a = oracle::algorithms::mcts_estimates(&first, 7, 40);
+    let b = oracle::algorithms::mcts_estimates(&second, 7, 40);
+    assert_eq!(a, b, "identical permitted inputs and seed, identical estimates");
+    assert_eq!(a.best().map(|c| c.action.id.clone()), Some("buy".to_string()));
+    assert_eq!(mcts_search(&first, 7, 40).best_action.map(|x| x.id), Some("buy".to_string()));
+    let outcomes = |id: &str| a.candidates.iter().find(|c| c.action.id == id).unwrap().outcomes.keys().copied().collect::<Vec<_>>();
+    assert_ne!(outcomes("buy"), outcomes("sell"), "two actions, two outcome distributions");
+    assert!(a.candidates.iter().all(|c| c.visits == 20));
+
+    assert_eq!(first.hash(), hash, "the search evaluates on branches");
+    assert_eq!(first.rng, rng, "the model's own stream is untouched by the search");
+    assert_eq!(world.facts, facts_before);
+    assert_eq!(world.get_frontier("world").unwrap(), frontier);
+    assert_eq!(world.draws.get(), 0);
+    assert_eq!(world.queries.get(), 2, "two builds, and nothing read during the searches");
+}
