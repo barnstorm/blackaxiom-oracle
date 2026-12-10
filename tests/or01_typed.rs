@@ -444,3 +444,43 @@ fn capped_with_ghost() -> CspProblem {
         constraints: vec![Constraint::SumAtMost(vec!["x".into(), "ghost".into()], 1)],
     }
 }
+
+/// OR-01, the correction: "Define arithmetic limits." An `Add` is held to its declared minimum and maximum, and where
+/// none is declared, to the integer type's own bounds: it saturates at `i64::MAX` and `i64::MIN` and never wraps.
+/// Directly: one below the maximum plus 5 is the maximum, and the maximum plus anything stays there; the minimum
+/// likewise downwards; a declared bound inside the range is the limit instead, and with both declared the maximum
+/// wins where they would cross. In a plan: from three below the maximum, `boost` (+2) twice meets `AtLeast(x, MAX)`
+/// at cost 2, ending exactly at the maximum; a goal past the maximum cannot be met, and because saturation is a fixed
+/// point the search ends with a proof rather than running on. `sink` (-10) once meets `AtMost(x, MIN)` from one above
+/// the minimum.
+#[test]
+fn arithmetic_saturates_at_the_integer_type_bounds_where_no_limit_is_declared() {
+    let x = |n: i64| GoapState::from([("x".into(), Value::Int(n))]);
+    let add = |delta: i64, min: Option<i64>, max: Option<i64>| GoapAction {
+        id: if delta >= 0 { "boost".into() } else { "sink".into() },
+        cost: 1,
+        effects: vec![Effect::Add { fact: "x".into(), delta, min, max }],
+        ..Default::default()
+    };
+    assert_eq!(add(5, None, None).apply(&x(i64::MAX - 1)), x(i64::MAX));
+    assert_eq!(add(i64::MAX, None, None).apply(&x(i64::MAX)), x(i64::MAX));
+    assert_eq!(add(-5, None, None).apply(&x(i64::MIN + 1)), x(i64::MIN));
+    assert_eq!(add(i64::MIN, None, None).apply(&x(-1)), x(i64::MIN));
+    assert_eq!(add(i64::MIN, None, None).apply(&x(i64::MIN)), x(i64::MIN));
+    assert_eq!(add(i64::MAX, None, None).apply(&GoapState::new()), x(i64::MAX), "an unknown starts from zero, then saturates");
+    // Declared limits are the limits where they are declared.
+    assert_eq!(add(i64::MAX, None, Some(100)).apply(&x(i64::MAX - 1)), x(100));
+    assert_eq!(add(i64::MIN, Some(-100), None).apply(&x(i64::MIN + 1)), x(-100));
+    let mut crossed = add(1, Some(10), Some(5));
+    crossed.id = "crossed".into();
+    assert_eq!(crossed.apply(&x(0)), x(5), "applied directly, the maximum wins where the bounds cross");
+
+    let boost = add(2, None, None);
+    let (plan, cost) = solved(plan_goap(x(i64::MAX - 3), vec![Condition::AtLeast("x".into(), i64::MAX)], vec![boost.clone()], 100).unwrap());
+    assert_eq!((plan.clone(), cost), (vec!["boost".to_string(), "boost".to_string()], 2));
+    assert_eq!(boost.apply(&boost.apply(&x(i64::MAX - 3))), x(i64::MAX));
+    let unreachable = vec![Condition::AtLeast("x".into(), i64::MAX), Condition::Is("done".into(), true.into())];
+    assert!(matches!(plan_goap(x(i64::MAX - 3), unreachable, vec![boost], 100).unwrap(), GoapOutcome::ProvenInfeasible { .. }), "saturation ends the search");
+    let (plan, cost) = solved(plan_goap(x(i64::MIN + 1), vec![Condition::AtMost("x".into(), i64::MIN)], vec![add(-10, None, None)], 100).unwrap());
+    assert_eq!((plan, cost), (vec!["sink".to_string()], 1));
+}
