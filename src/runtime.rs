@@ -1085,7 +1085,7 @@ impl nexus::Provider for DecisionRuntime {
         }
         let mut r = nexus::Receipt::new(&intent.operation_id, nexus::Status::Rejected);
         r.authority_revision = Some(format!("r{}", self.traces.len()));
-        if intent.action_type != "decision.begin" {
+        if intent.action_type != crate::protocol::messages::BEGIN {
             r.code = Some(ErrorCode::Unsupported);
             r.message = format!("oracle begins decision jobs (decision.begin); not {}", intent.action_type);
         } else {

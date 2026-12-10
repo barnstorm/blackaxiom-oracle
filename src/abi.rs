@@ -375,7 +375,7 @@ pub unsafe extern "C" fn dec_receive(r: *mut DecRuntime, message: DecView) -> De
     };
     match catch_unwind(AssertUnwindSafe(|| -> Result<()> {
         let msg = DecisionMessage::from_value(&json::parse_bytes(bytes)?)?;
-        if msg.msg_type == "decision.result" {
+        if msg.msg_type == crate::protocol::messages::RESULT {
             let res = DecisionResult::from_value(&msg.payload)?;
             (*r).inner.accept_external_result(res)?;
         }

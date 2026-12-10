@@ -218,7 +218,7 @@ impl ExternalEndpointProvider {
 
     /// Delivers an inbound `decision.result` message from the external service.
     pub fn deliver_message(&mut self, msg: &DecisionMessage) -> Result<()> {
-        if msg.msg_type == "decision.result" {
+        if msg.msg_type == crate::protocol::messages::RESULT {
             let res = DecisionResult::from_value(&msg.payload)?;
             self.received_results.insert(res.job_id.clone(), res);
             Ok(())
@@ -242,7 +242,7 @@ impl DecisionProvider for ExternalEndpointProvider {
         let seq = self.next_seq;
         self.next_seq += 1;
         self.outbox.push_back(DecisionMessage {
-            msg_type: "decision.begin".into(),
+            msg_type: crate::protocol::messages::BEGIN.into(),
             message_id: format!("ext:begin:{seq}"),
             session_id: "session:1".into(),
             sender: "oracle:runtime".into(),
@@ -274,7 +274,7 @@ impl DecisionProvider for ExternalEndpointProvider {
         let seq = self.next_seq;
         self.next_seq += 1;
         self.outbox.push_back(DecisionMessage {
-            msg_type: "decision.cancel".into(),
+            msg_type: crate::protocol::messages::CANCEL.into(),
             message_id: format!("ext:cancel:{seq}"),
             session_id: "session:1".into(),
             sender: "oracle:runtime".into(),

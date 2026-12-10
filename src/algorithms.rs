@@ -723,7 +723,7 @@ impl DecisionProvider for GoapProvider {
                     let mut progress = vec![
                         ("expansions", Value::Int(search.expansions as i64)),
                         ("work_unit", "node_expansion".into()),
-                        ("continuation", "decision.advance".into()),
+                        ("continuation", crate::protocol::messages::ADVANCE.into()),
                         ("executable_prefix", Value::List(Vec::new())),
                     ];
                     if total_limit > 0 {

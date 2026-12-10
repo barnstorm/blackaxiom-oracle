@@ -588,6 +588,33 @@ impl DecisionResult {
     }
 }
 
+/// ORACLE's own protocol message names, defined once (spec 18's message table; rule 2: an engine's own message
+/// names live in that engine). `BEGIN`, `ADVANCE` and `OUTCOME` are what `nexus::Provider::submit` on the runtime
+/// takes as an intent's `action_type`; the others name `DecisionMessage`s. The decision journal's event types are
+/// the job statuses of spec 10 under `decision.` (`journal_event_type`).
+pub mod messages {
+    use super::JobStatus;
+
+    pub const DESCRIBE: &str = "decision.describe";
+    pub const CONFIGURE: &str = "decision.configure";
+    pub const BEGIN: &str = "decision.begin";
+    pub const ADVANCE: &str = "decision.advance";
+    pub const QUERY: &str = "decision.query";
+    pub const QUERY_RESULT: &str = "decision.query_result";
+    pub const RESULT: &str = "decision.result";
+    pub const CANCEL: &str = "decision.cancel";
+    pub const STATUS: &str = "decision.status";
+    pub const OUTCOME: &str = "decision.outcome";
+    pub const CHECKPOINT: &str = "decision.checkpoint";
+
+    /// The decision journal's event type for a job that reached `status`: `decision.completed`, `decision.partial`,
+    /// `decision.budget_exhausted`, `decision.cancelled`, `decision.expired`, `decision.failed` and so on, one per
+    /// status value of spec 10.
+    pub fn journal_event_type(status: JobStatus) -> String {
+        format!("decision.{}", status.as_str())
+    }
+}
+
 /// External decision service protocol message (spec 18).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DecisionMessage {
