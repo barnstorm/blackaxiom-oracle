@@ -629,8 +629,21 @@ impl DecisionProvider for GoapProvider {
                     r.status = JobStatus::BudgetExhausted;
                     r.reason_code = "BUDGET_EXHAUSTED_NO_PROOF".into();
                 } else {
+                    // Spec 10: "A partial result shall identify its completeness, dependencies, validity, and
+                    // required continuation." A search in progress has no plan yet, so no executable prefix; its
+                    // validity is the context's frontier, which the result carries.
                     r.status = JobStatus::Partial;
                     r.reason_code = "SLICE_COMPLETE".into();
+                    let mut progress = vec![
+                        ("expansions", Value::Int(search.expansions as i64)),
+                        ("work_unit", "node_expansion".into()),
+                        ("continuation", "decision.advance".into()),
+                        ("executable_prefix", Value::List(Vec::new())),
+                    ];
+                    if total_limit > 0 {
+                        progress.push(("remaining_budget", Value::Int(total_limit.saturating_sub(search.expansions) as i64)));
+                    }
+                    r.proposal = Value::map(progress);
                 }
                 Ok(r)
             }

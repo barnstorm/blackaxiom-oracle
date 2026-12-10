@@ -112,6 +112,8 @@ struct JobRecord {
     cancelled: bool,
     priority: i64,
     triggers: Vec<JobTrigger>,
+    /// The code of the error that failed the job, kept for its receipt (NEXUS 20: stable codes).
+    failure: Option<ErrorCode>,
 }
 
 /// Read-only runtime snapshot for diagnostics and inspection (spec 25, 12, D-34).
@@ -325,6 +327,7 @@ impl DecisionRuntime {
                 cancelled: false,
                 priority: 0,
                 triggers: Vec::new(),
+                failure: None,
             },
         );
         Ok(())
@@ -378,6 +381,7 @@ impl DecisionRuntime {
                 reg.lifecycle = ProviderLifecycle::Failed;
                 if let Some(j) = self.jobs.get_mut(job_id) {
                     j.status = JobStatus::Failed;
+                    j.failure = Some(e.code);
                 }
                 return Err(e);
             }
@@ -925,6 +929,7 @@ impl DecisionRuntime {
                         cancelled: jv.get("cancelled").and_then(Value::as_bool).unwrap_or(false),
                         priority: 0,
                         triggers: Vec::new(),
+                        failure: None,
                     },
                 );
             }
@@ -1101,14 +1106,33 @@ impl nexus::Provider for DecisionRuntime {
         let mut out = r.clone();
         if let Some(job_id) = &r.external_task_id {
             if let Some(job) = self.jobs.get(job_id) {
-                out.status = match job.status {
-                    JobStatus::Running | JobStatus::WaitingInput => nexus::Status::Running,
-                    JobStatus::Completed | JobStatus::Partial => nexus::Status::Completed,
-                    JobStatus::Failed | JobStatus::Unsupported | JobStatus::BudgetExhausted | JobStatus::Expired => nexus::Status::Failed,
-                    JobStatus::Cancelled => nexus::Status::Cancelled,
-                    JobStatus::Queued => nexus::Status::Queued,
+                // Spec 11: "`partial` is a nonterminal state unless the consumer explicitly closes the job and
+                // accepts the partial result", so a partial job is running. An exhausted budget is a failure with
+                // the stable code WORK_LIMIT_REACHED (NEXUS 20), distinct from a proven infeasibility, which is a
+                // completed job with a `no_decision` result (spec 16.1: "Budget exhaustion shall not establish
+                // impossibility"). A failed job keeps the code of the error that failed it.
+                let (status, code) = match job.status {
+                    JobStatus::Running | JobStatus::WaitingInput | JobStatus::Partial => (nexus::Status::Running, None),
+                    JobStatus::Completed => (nexus::Status::Completed, None),
+                    JobStatus::BudgetExhausted => (nexus::Status::Failed, Some(ErrorCode::WorkLimitReached)),
+                    JobStatus::Unsupported => (nexus::Status::Failed, Some(ErrorCode::Unsupported)),
+                    JobStatus::Failed => (nexus::Status::Failed, Some(job.failure.unwrap_or(ErrorCode::Internal))),
+                    JobStatus::Expired => (nexus::Status::Expired, None),
+                    JobStatus::Cancelled => (nexus::Status::Cancelled, None),
+                    JobStatus::Queued => (nexus::Status::Queued, None),
                 };
+                out.status = status;
+                out.code = code;
                 out.message = format!("job {job_id} {}", job.status.as_str());
+                // The job's own disposition as stable codes, in a namespaced field (NEXUS 20: "Preserve native
+                // error details in a namespaced field"), so a caller reads it without parsing the message.
+                let mut native = vec![("job_status", Value::from(job.status.as_str()))];
+                if let Some(res) = &job.result {
+                    native.push(("result_id", res.result_id.as_str().into()));
+                    native.push(("result_kind", res.kind.as_str().into()));
+                    native.push(("reason_code", res.reason_code.as_str().into()));
+                }
+                out.details = Value::map([("oracle", Value::map(native))]);
             }
         }
         Ok(out)
