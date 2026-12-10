@@ -351,6 +351,39 @@ impl Effect {
             Effect::Add { fact, delta, .. } => format!("Add({fact}, {delta})"),
         }
     }
+
+    /// As data: `{fact, set}` for `Set`, `{fact, add, min?, max?}` for `Add`.
+    pub fn to_value(&self) -> Value {
+        match self {
+            Effect::Set(fact, value) => Value::map([("fact", fact.as_str().into()), ("set", value.clone())]),
+            Effect::Add { fact, delta, min, max } => {
+                let mut m = vec![("fact", Value::from(fact.as_str())), ("add", Value::Int(*delta))];
+                if let Some(lo) = min {
+                    m.push(("min", Value::Int(*lo)));
+                }
+                if let Some(hi) = max {
+                    m.push(("max", Value::Int(*hi)));
+                }
+                Value::map(m)
+            }
+        }
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let fact = v.get("fact").and_then(Value::as_str).ok_or_else(|| bad(&format!("an effect names its fact: {v:?}")))?;
+        let bound = |k: &str| -> Result<Option<i64>> {
+            match v.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Int(n)) => Ok(Some(*n)),
+                Some(other) => Err(bad(&format!("effect on {fact}: {k} must be an integer, not {other:?}"))),
+            }
+        };
+        match (v.get("set"), v.get("add")) {
+            (Some(value), None) => Ok(Effect::Set(fact.into(), value.clone())),
+            (None, Some(Value::Int(delta))) => Ok(Effect::Add { fact: fact.into(), delta: *delta, min: bound("min")?, max: bound("max")? }),
+            _ => Err(bad(&format!("not an effect (one of set, or add with an integer): {v:?}"))),
+        }
+    }
 }
 
 /// One planning action. `preconditions` are the `Condition`s that must all hold for the action to apply, and
@@ -390,6 +423,42 @@ impl GoapAction {
             e.apply(&mut next);
         }
         next
+    }
+
+    /// As data: `{id, cost, preconditions, effects, requires_present}`, each condition and effect in its own data form.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("id", self.id.as_str().into()),
+            ("cost", Value::Int(self.cost)),
+            ("preconditions", Value::List(self.preconditions.iter().map(Condition::to_value).collect())),
+            ("effects", Value::List(self.effects.iter().map(Effect::to_value).collect())),
+            ("requires_present", Value::Bool(self.requires_present)),
+        ])
+    }
+
+    /// From `to_value`'s form. `preconditions`, `effects` and `requires_present` may be omitted (none, none, false).
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let id = v.get("id").and_then(Value::as_str).ok_or_else(|| bad(&format!("a GOAP action names its id: {v:?}")))?;
+        let cost = v.get("cost").and_then(Value::as_int).ok_or_else(|| bad(&format!("GOAP action {id} declares an integer cost")))?;
+        let list = |k: &str| -> Result<&[Value]> {
+            match v.get(k) {
+                None | Some(Value::Null) => Ok(&[]),
+                Some(Value::List(items)) => Ok(items),
+                Some(other) => Err(bad(&format!("GOAP action {id}: {k} must be a list, not {other:?}"))),
+            }
+        };
+        let requires_present = match v.get("requires_present") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(b)) => *b,
+            Some(other) => return Err(bad(&format!("GOAP action {id}: requires_present must be a Boolean, not {other:?}"))),
+        };
+        Ok(GoapAction {
+            id: id.into(),
+            cost,
+            preconditions: list("preconditions")?.iter().map(Condition::from_value).collect::<Result<_>>()?,
+            effects: list("effects")?.iter().map(Effect::from_value).collect::<Result<_>>()?,
+            requires_present,
+        })
     }
 
     /// The facts this action compares or adds to.
@@ -583,10 +652,27 @@ impl DecisionProvider for GoapProvider {
         self.desc.clone()
     }
 
+    /// The job plans over the provider's configured actions and any the context gives as data (`payload.actions`, a
+    /// list in `GoapAction::to_value`'s form). An action id given twice is refused with `DuplicateConflict`; the
+    /// problem is then validated as a whole (`GoapSearch::new`).
     fn begin(&mut self, ctx: &DecisionContext) -> Result<()> {
         let init = ctx.payload.get("initial").and_then(Value::as_map).cloned().unwrap_or_default();
         let goal = goal_from_value(ctx.payload.get("goal"))?;
-        let search = GoapSearch::new(init, goal, self.actions.clone())?;
+        let mut actions = self.actions.clone();
+        match ctx.payload.get("actions") {
+            None | Some(Value::Null) => {}
+            Some(Value::List(items)) => {
+                for item in items {
+                    let a = GoapAction::from_value(item)?;
+                    if actions.iter().any(|known| known.id == a.id) {
+                        return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("GOAP action {} is defined twice", a.id)));
+                    }
+                    actions.push(a);
+                }
+            }
+            Some(other) => return Err(bad(&format!("GOAP actions must be a list of actions, not {other:?}"))),
+        }
+        let search = GoapSearch::new(init, goal, actions)?;
         self.jobs.insert(ctx.job_id.clone(), (ctx.clone(), search));
         Ok(())
     }

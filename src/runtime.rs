@@ -311,8 +311,13 @@ impl DecisionRuntime {
             ));
         }
         if let Err(e) = reg.provider.begin(&ctx) {
-            // Failure isolation: mark only this provider failed (D-33).
-            reg.lifecycle = ProviderLifecycle::Failed;
+            // Failure isolation: a provider fault marks only this provider failed (D-33). A context the provider
+            // refuses (an invalid schema, an unknown or duplicate reference) is a refusal of that job's input, not a
+            // provider failure (spec 26 keeps "Invalid result schema" and "Provider crash" apart): the provider stays
+            // ready for other jobs.
+            if matches!(e.code, ErrorCode::Internal | ErrorCode::ProviderUnavailable) {
+                reg.lifecycle = ProviderLifecycle::Failed;
+            }
             return Err(e);
         }
         self.jobs.insert(
