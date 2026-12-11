@@ -141,6 +141,16 @@ impl DecisionProvider for UtilityProvider {
         Ok(())
     }
 
+    /// The jobs' contexts (spec 19: "job contexts"): a utility job is evaluated from its context alone.
+    fn export_state(&self) -> Value {
+        Value::map([("contexts", crate::provider::contexts_to_value(&self.contexts))])
+    }
+
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        self.contexts = crate::provider::contexts_from_value(state.get("contexts"))?;
+        Ok(())
+    }
+
     fn boxed_clone(&self) -> Box<dyn DecisionProvider> {
         Box::new(self.clone())
     }

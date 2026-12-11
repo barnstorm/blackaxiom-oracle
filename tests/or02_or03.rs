@@ -579,9 +579,9 @@ struct TypedProblem {
 
 /// The defined behaviour, read again from the documentation of `Condition`, `Effect` and `GoapAction` and written
 /// here without calling the library's `holds`, `applicable` or `apply`: a comparison on an absent or non-integer fact
-/// is false; an `Add` starts from the integer held or from zero, adds with saturation at the type's bounds, then is
-/// held to its declared minimum and maximum (the maximum winning); `requires_present` asks every fact the action
-/// compares or adds to for an integer.
+/// is false; an `Add` starts from the integer held or, where the fact is unknown, from the effect's declared default,
+/// and is undefined with neither; the sum saturates at the type's bounds, is refused below a declared minimum and held
+/// at a declared maximum; `requires_present` asks every fact the action compares or adds to for an integer.
 mod typed_reference {
     use super::*;
 

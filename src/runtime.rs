@@ -1070,9 +1070,9 @@ impl DecisionRuntime {
     /// explicit state migration or rejection of incompatible checkpoints"): a version 1 body has no queue, triggers,
     /// priorities, work used, confirmed outcomes, frontiers, journal or receipts, and they restore empty, the clock at
     /// 0 and the sequence for new jobs past every job id the body holds. Any other version is refused. The restore is
-    /// all-or-nothing: the whole body is read, and every registered provider's state restored into a copy of it,
-    /// before anything is written, so a malformed body, or a provider that refuses its state, leaves the runtime and
-    /// every provider as they were.
+    /// all-or-nothing: the whole body is read before anything is written, and a provider that refuses its state has
+    /// the providers restored before it given back the state they exported just before, so a malformed body, or a
+    /// provider that refuses its state, leaves the runtime and every provider as they were.
     pub fn restore_checkpoint(&mut self, cp: &Value) -> Result<()> {
         let body = req(cp, "body")?;
         let checksum = req_str(cp, "checksum")?;
@@ -1154,17 +1154,26 @@ impl DecisionRuntime {
                 .unwrap_or(0),
         };
 
-        // Each provider restores into a copy, and the copies replace the registered providers only when every one
-        // took its state, so a provider that refuses its state leaves every provider, and the runtime, as they were.
-        let mut providers = self.providers.clone();
+        // Each provider's own state is exported first; if a provider refuses its checkpoint state, the providers
+        // already restored are given back what they exported, so a provider that refuses its state leaves every
+        // provider, and the runtime, as they were. The providers are restored in place (a provider may hold handles
+        // that a copy would not carry, as the C callback provider does).
         if let Some(ps) = body.get("provider_states").and_then(Value::as_map) {
+            let mut restored: Vec<(String, Value)> = Vec::new();
             for (id, st) in ps {
-                if let Some(reg) = providers.get_mut(id) {
-                    reg.provider.restore_state(st)?;
+                let Some(reg) = self.providers.get_mut(id) else { continue };
+                let backup = reg.provider.export_state();
+                if let Err(e) = reg.provider.restore_state(st) {
+                    for (done, previous) in restored.into_iter().rev() {
+                        if let Some(r) = self.providers.get_mut(&done) {
+                            r.provider.restore_state(&previous)?;
+                        }
+                    }
+                    return Err(e);
                 }
+                restored.push((id.clone(), backup));
             }
         }
-        self.providers = providers;
         self.seed = seed;
         self.leases = leases;
         self.jobs = jobs;

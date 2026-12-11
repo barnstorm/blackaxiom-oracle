@@ -65,6 +65,36 @@ pub trait DecisionProvider {
     fn boxed_clone(&self) -> Box<dyn DecisionProvider>;
 }
 
+/// The jobs' contexts as data, for a provider whose only continuation is each job's context.
+pub(crate) fn contexts_to_value(contexts: &BTreeMap<String, DecisionContext>) -> Value {
+    Value::List(contexts.values().map(DecisionContext::to_value).collect())
+}
+
+/// The jobs' contexts read back from `contexts_to_value`'s form.
+pub(crate) fn contexts_from_value(v: Option<&Value>) -> Result<BTreeMap<String, DecisionContext>> {
+    let items = match v {
+        None | Some(Value::Null) => return Ok(BTreeMap::new()),
+        Some(Value::List(items)) => items,
+        Some(other) => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("a provider's contexts are a list, not {other:?}"))),
+    };
+    items.iter().map(|c| DecisionContext::from_value(c).map(|c| (c.job_id.clone(), c))).collect()
+}
+
+/// Results by key as data, `[{key, result}]`, and back.
+fn results_to_value(results: &BTreeMap<String, DecisionResult>) -> Value {
+    Value::List(results.iter().map(|(k, r)| Value::map([("key", k.as_str().into()), ("result", r.to_value())])).collect())
+}
+
+fn results_from_value(v: Option<&Value>) -> Result<BTreeMap<String, DecisionResult>> {
+    let mut out = BTreeMap::new();
+    for item in v.and_then(Value::as_list).unwrap_or(&[]) {
+        let key = item.get("key").and_then(Value::as_str).ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a stored result names its key"))?;
+        let result = DecisionResult::from_value(item.get("result").ok_or_else(|| NexusError::new(ErrorCode::InvalidSchema, "a stored result has its result"))?)?;
+        out.insert(key.to_string(), result);
+    }
+    Ok(out)
+}
+
 type CallbackFn = Arc<dyn Fn(&DecisionContext, &WorkBudget) -> Result<DecisionResult> + Send + Sync>;
 
 /// Game-native host callback provider (Phase 3 / D-02).
@@ -195,6 +225,25 @@ impl DecisionProvider for RecordedProvider {
         Ok(())
     }
 
+    /// The jobs' contexts and the recordings (spec 19: "job contexts", and a replay "shall consume its recorded
+    /// responses").
+    fn export_state(&self) -> Value {
+        Value::map([("contexts", contexts_to_value(&self.contexts)), ("recordings", results_to_value(&self.recordings))])
+    }
+
+    /// Reads `export_state`'s form whole before replacing anything; `Null` restores no jobs and keeps the recordings.
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        if *state == Value::Null {
+            self.contexts.clear();
+            return Ok(());
+        }
+        let contexts = contexts_from_value(state.get("contexts"))?;
+        let recordings = results_from_value(state.get("recordings"))?;
+        self.contexts = contexts;
+        self.recordings = recordings;
+        Ok(())
+    }
+
     fn advance(&mut self, job_id: &str, _slice: &WorkBudget) -> Result<DecisionResult> {
         let ctx = self
             .contexts
@@ -305,6 +354,39 @@ impl DecisionProvider for ExternalEndpointProvider {
             sequence: seq,
             payload: Value::map([("job_id", job_id.into())]),
         });
+        Ok(())
+    }
+
+    /// The jobs' contexts, the results received, the messages not yet sent and the message sequence (spec 19:
+    /// "outstanding requests"), so a request begun before a checkpoint is still sent, and still answered, after it.
+    fn export_state(&self) -> Value {
+        Value::map([
+            ("contexts", contexts_to_value(&self.contexts)),
+            ("received_results", results_to_value(&self.received_results)),
+            ("outbox", Value::List(self.outbox.iter().map(DecisionMessage::to_value).collect())),
+            ("next_seq", Value::Int(self.next_seq as i64)),
+        ])
+    }
+
+    /// Reads `export_state`'s form whole before replacing anything; `Null` restores no jobs.
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        if *state == Value::Null {
+            self.contexts.clear();
+            self.received_results.clear();
+            self.outbox.clear();
+            return Ok(());
+        }
+        let contexts = contexts_from_value(state.get("contexts"))?;
+        let received = results_from_value(state.get("received_results"))?;
+        let outbox = state.get("outbox").and_then(Value::as_list).unwrap_or(&[]).iter().map(DecisionMessage::from_value).collect::<Result<VecDeque<_>>>()?;
+        let next_seq = match state.get("next_seq") {
+            Some(Value::Int(n)) if *n >= 1 => *n as u64,
+            other => return Err(NexusError::new(ErrorCode::InvalidSchema, format!("next_seq must be a positive integer, not {other:?}"))),
+        };
+        self.contexts = contexts;
+        self.received_results = received;
+        self.outbox = outbox;
+        self.next_seq = next_seq;
         Ok(())
     }
 

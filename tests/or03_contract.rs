@@ -550,3 +550,86 @@ fn the_goap_continuation_reads_back_exactly_and_an_incompatible_one_is_refused()
         assert_eq!(other.advance_job("job:own", &WorkBudget::single("candidate_evaluation", 1)).unwrap().reason_code, "NOTHING_TO_DO", "{what}: the host provider kept its job");
     }
 }
+
+/// GEN-05 restoration for the other providers the library bundles (spec 19: a checkpoint holds "job contexts or
+/// restorable references, job status, continuation state, ... outstanding requests"; D-26; D-33): each declares
+/// checkpoint support, so each keeps its jobs across a checkpoint. A job begun before the checkpoint (as text, through
+/// `nexus::contract::Checkpoint`) advances after the restore into a fresh runtime, with the providers registered again,
+/// as on the uninterrupted twin, and no provider is marked failed:
+/// - `UtilityProvider` ranks the job's candidates;
+/// - `RecordedProvider` answers with its recorded result, the recording kept;
+/// - `ExternalEndpointProvider` keeps its outstanding request: the begin message still in its outbox, the job waiting
+///   for input, and a result the service delivers after the restore is the job's result.
+#[test]
+fn every_bundled_provider_keeps_its_jobs_across_a_checkpoint() {
+    use nexus::contract::Checkpoint;
+    use oracle::provider::{ExternalEndpointProvider, RecordedProvider};
+    use std::collections::BTreeMap;
+    let utility = UtilityProvider::new("native:utility", UtilityEvaluator { weights: BTreeMap::from([("food".to_string(), 2)]), min_score: 0 }).unwrap();
+    let recorded_ctx = DecisionContext::new("job:rec", "agent:2", DecisionStage::ActionSelection, 1, 1);
+    let mut recorded = RecordedProvider::new("replay:host", &[DecisionStage::ActionSelection]).unwrap();
+    recorded.record("job:rec", DecisionResult::completed(&recorded_ctx, "res:rec", ResultKind::ActionProposal, Value::map([("action", "wait".into())])));
+    let external = ExternalEndpointProvider::new(ProviderDescriptor::new("remote:advisor", "1.0.0", &[DecisionStage::ActionSelection]).unwrap());
+    let fresh = || {
+        let mut rt = DecisionRuntime::new(5);
+        rt.register_provider(Box::new(utility.clone())).unwrap();
+        rt.register_provider(Box::new(recorded.clone())).unwrap();
+        rt.register_provider(Box::new(external.clone())).unwrap();
+        rt
+    };
+    let mut rt = fresh();
+    let mut utility_ctx = DecisionContext::new("job:util", "agent:1", DecisionStage::ActionSelection, 1, 1);
+    utility_ctx.payload = Value::map([(
+        "candidates",
+        Value::List(vec![
+            Value::map([("id", "eat".into()), ("factors", Value::map([("food", Value::Int(5))]))]),
+            Value::map([("id", "sleep".into()), ("factors", Value::map([("food", Value::Int(1))]))]),
+        ]),
+    )]);
+    submit(&mut rt, "op:util", "native:utility", &utility_ctx);
+    submit(&mut rt, "op:rec", "replay:host", &recorded_ctx);
+    let external_ctx = DecisionContext::new("job:ext", "agent:3", DecisionStage::ActionSelection, 1, 1);
+    submit(&mut rt, "op:ext", "remote:advisor", &external_ctx);
+
+    let text = nexus::json::encode(&Checkpoint::export_checkpoint(&rt).unwrap());
+    let mut restored = fresh();
+    Checkpoint::restore_checkpoint(&mut restored, &nexus::json::parse(&text).unwrap()).unwrap();
+    assert_eq!(Checkpoint::state_hash(&restored), Checkpoint::state_hash(&rt));
+    let mut twin = rt.clone();
+    let slice = WorkBudget::single("candidate_evaluation", 10);
+    for job in ["job:util", "job:rec", "job:ext"] {
+        let after = restored.advance_job(job, &slice).unwrap_or_else(|e| panic!("{job}: {e:?}"));
+        assert_eq!(after, twin.advance_job(job, &slice).unwrap(), "{job}");
+    }
+    let util = restored.get_result("job:util").unwrap();
+    assert_eq!(util.proposal.get("action_type"), Some(&Value::from("eat")));
+    assert_eq!(restored.get_result("job:rec").unwrap().proposal.get("action"), Some(&Value::from("wait")));
+    let waiting = restored.advance_job("job:ext", &slice).unwrap();
+    assert_eq!((waiting.status, waiting.reason_code.as_str()), (JobStatus::WaitingInput, "AWAITING_EXTERNAL"));
+    for id in ["native:utility", "replay:host", "remote:advisor"] {
+        assert_eq!(restored.provider_lifecycle(id), Some(ProviderLifecycle::Ready), "{id}");
+    }
+    assert!(restored.inspect().failed_providers.is_empty());
+
+    // The outstanding request survives, and the service's answer after the restore is the job's result: the external
+    // provider's state, as the restored runtime exports it, restored into the host's endpoint.
+    let state = restored.export_checkpoint();
+    let ext_state = state.get("body").and_then(|b| b.get("provider_states")).and_then(|p| p.get("remote:advisor")).cloned().unwrap();
+    let mut endpoint = external.clone();
+    endpoint.restore_state(&ext_state).unwrap();
+    assert_eq!(endpoint.poll_outbox().map(|m| (m.msg_type, m.job_id)), Some((messages::BEGIN.to_string(), Some("job:ext".to_string()))), "the begin for job:ext is still to be sent");
+    let answer = DecisionResult::completed(&external_ctx, "res:ext", ResultKind::ActionProposal, Value::map([("action", "flee".into())]));
+    let msg = DecisionMessage {
+        msg_type: messages::RESULT.into(),
+        message_id: "ext:result:1".into(),
+        session_id: "session:1".into(),
+        sender: "remote:advisor".into(),
+        recipient: "oracle:runtime".into(),
+        job_id: Some("job:ext".into()),
+        decision_epoch: 1,
+        sequence: 1,
+        payload: answer.to_value(),
+    };
+    endpoint.deliver_message(&msg).unwrap();
+    assert_eq!(endpoint.advance("job:ext", &slice).unwrap().proposal.get("action"), Some(&Value::from("flee")));
+}
