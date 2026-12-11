@@ -465,11 +465,10 @@ fn facts_that_differ_only_in_their_arguments_are_kept_apart_and_an_action_change
     assert_eq!(model.apply(&take_axe).unwrap_err().code, ErrorCode::PreconditionFailed, "holds(axe) is at its minimum");
     assert_eq!(held(&model), (Some(Value::Int(0)), Some(Value::Int(2)), Some(Value::Int(9))));
 
-    // The same address served twice is refused.
+    // The same address served twice is two facts at one frontier (a predicate of cardinality many), both kept.
     let twice = MockWorld::new("r1", 10, vec![fact_with("camp", "holds", axe(), 5), fact_with("camp", "holds", axe(), 6)]);
-    let err = ProviderModel::from_permitted(&twice, &observer, &twice.get_frontier("world").unwrap(), &Assumptions::new(7)).unwrap_err();
-    assert_eq!(err.code, ErrorCode::DuplicateConflict, "{err}");
-    assert!(err.message.contains("camp.holds"), "{err}");
+    let both = ProviderModel::from_permitted(&twice, &observer, &twice.get_frontier("world").unwrap(), &Assumptions::new(7)).unwrap();
+    assert_eq!(both.facts_at("camp", "holds", &axe()), vec![&Value::Int(5), &Value::Int(6)]);
 }
 
 /// Spec 15: `undo` gives "Restored prior state when reversible capability is supported", and the model declares
@@ -510,4 +509,119 @@ fn sample_then_undo_restores_the_samples_the_stream_and_the_hash() {
     assert_eq!(state(&model), start);
     assert_eq!(model.fact("market", "grain"), Some(&Value::Int(5)));
     assert_eq!(model.undo().unwrap_err().code, ErrorCode::InvalidTransition, "nothing left to undo");
+}
+
+/// A fact as a world without arguments serves it: subject, predicate and value, at revision `revision`.
+fn served(subject: &str, predicate: &str, value: Value, revision: &str) -> common::VisibleFact {
+    common::VisibleFact { fact: nexus::Fact::new(subject, predicate, value, 10, revision, "mock:world"), policy: "public".into() }
+}
+
+/// OR-04.T1: "A caller can evaluate a sequence of hypothetical actions against a model derived from permitted facts",
+/// where a subject holds several facts of one predicate and the world serves them with no arguments, as EDICT serves
+/// a predicate of cardinality many (its default): `camp:a` holds `"axe"` and `"rope"`, both `example:holds`. Several
+/// values at one frontier are not "facts from different revisions" (spec 9), so:
+/// - the model holds every permitted fact: `facts_at` gives both values; `fact_at` gives none, there being no one
+///   value; the observation lists both; the other facts are there as before;
+/// - an action names the fact it changes among those at the address by the value it holds
+///   (`FactPredicate::holding`): trading the axe for a knife, then the knife for a saw, changes that fact alone, the
+///   rope untouched; undo walks back to the root, its hash included; a fork is independent;
+/// - an action naming a value the address does not hold is refused `UNKNOWN_REFERENCE`, and one naming no value at an
+///   address holding several is refused `INVALID_SCHEMA` (it does not say which), each changing nothing;
+/// - integer facts are changed the same way (an Add to the debt of 5 leaves the debt of 7), two facts holding the same
+///   value are both kept and one of them changed, and the evaluation with no objective counts every fact;
+/// - an objective at an address holding several values is refused `INVALID_SCHEMA` (there is no one value to score);
+/// - what spec 9 forbids is refused: a page that combines facts from different revisions, `STALE_CURSOR`;
+/// - none of it reached the world.
+#[test]
+fn two_facts_on_one_subject_and_predicate_with_no_arguments_are_both_in_the_model_and_an_action_changes_the_one_it_names() {
+    let s = |v: &str| Value::from(v);
+    let world = MockWorld::new(
+        "r1",
+        10,
+        vec![
+            served("camp:a", "example:holds", s("axe"), "r1"),
+            served("camp:a", "example:holds", s("rope"), "r1"),
+            served("camp:a", "example:strength", Value::Int(7), "r1"),
+            served("camp:a", "example:owes", Value::Int(7), "r1"),
+            served("camp:a", "example:owes", Value::Int(5), "r1"),
+            served("camp:b", "example:holds", s("axe"), "r1"),
+            served("camp:b", "example:holds", s("axe"), "r1"),
+        ],
+    );
+    let observer = Observer::scoped("agent.1", &["public"]);
+    let frontier = world.get_frontier("world").unwrap();
+    let trade = |id: &str, subject: &str, from: &str, to: &str| ProviderAction {
+        id: id.into(),
+        subject: subject.into(),
+        predicate: FactPredicate::from("example:holds").holding(s(from)),
+        change: FactChange::Set(s(to)),
+    };
+    let pay = ProviderAction {
+        id: "pay".into(),
+        subject: "camp:a".into(),
+        predicate: FactPredicate::from("example:owes").holding(Value::Int(5)),
+        change: FactChange::Add { delta: -2, min: Some(0), max: None },
+    };
+    let assumptions = Assumptions::new(3)
+        .with_action(trade("knife", "camp:a", "axe", "knife"))
+        .with_action(trade("saw", "camp:a", "knife", "saw"))
+        .with_action(pay.clone())
+        .with_max_steps(8);
+    let mut model = ProviderModel::from_permitted(&world, &observer, &frontier, &assumptions).unwrap();
+
+    let held = |m: &ProviderModel| m.facts_at("camp:a", "example:holds", &[]).into_iter().cloned().collect::<Vec<_>>();
+    assert_eq!(held(&model), vec![s("axe"), s("rope")], "both facts are in the model");
+    assert_eq!(model.fact("camp:a", "example:holds"), None, "there is no one value at the address");
+    assert_eq!(model.fact("camp:a", "example:strength"), Some(&Value::Int(7)), "the other facts are there as before");
+    assert_eq!(model.facts_at("camp:a", "example:strength", &[]), vec![&Value::Int(7)]);
+    let observed = model.observe(0);
+    assert_eq!(
+        observed.get("multi_valued_facts").and_then(|m| m.get("camp:a.example:holds")),
+        Some(&Value::List(vec![s("axe"), s("rope")])),
+        "the observation lists both: {observed:?}"
+    );
+    assert_eq!(model.evaluate(0), (7 + 7 + 5) * 1000, "every integer fact counts");
+
+    // The sequence knife, saw changes the axe fact alone.
+    let root = model.clone();
+    let h0 = model.hash();
+    let by_id = |m: &ProviderModel, id: &str| m.enumerate_actions(16).into_iter().find(|a| a.id == id).unwrap();
+    model.apply(&by_id(&model, "knife")).unwrap();
+    assert_eq!(held(&model), vec![s("knife"), s("rope")]);
+    let fork = model.fork("branch");
+    model.apply(&by_id(&model, "saw")).unwrap();
+    assert_eq!(held(&model), vec![s("rope"), s("saw")], "two facts still, one changed");
+    assert_eq!(held(&fork), vec![s("knife"), s("rope")], "a fork is independent");
+    model.undo().unwrap();
+    assert_eq!(held(&model), vec![s("knife"), s("rope")]);
+    model.undo().unwrap();
+    assert_eq!((model.hash(), &model), (h0, &root), "undo walks back to the root");
+
+    // Refusals change nothing.
+    let lamp = trade("lamp", "camp:a", "lamp", "oil");
+    assert_eq!(model.apply(&lamp).unwrap_err().code, ErrorCode::UnknownReference);
+    let unnamed = ProviderAction { id: "which".into(), subject: "camp:a".into(), predicate: "example:holds".into(), change: FactChange::Set(s("oil")) };
+    let err = model.apply(&unnamed).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSchema, "{err}");
+    assert_eq!(model, root, "a refused action changes nothing");
+
+    // Integer facts, and two facts holding one value.
+    model.apply(&pay).unwrap();
+    assert_eq!(model.facts_at("camp:a", "example:owes", &[]), vec![&Value::Int(3), &Value::Int(7)], "the debt of 5 is paid down, the debt of 7 is not");
+    model.undo().unwrap();
+    assert_eq!(model.facts_at("camp:b", "example:holds", &[]), vec![&s("axe"), &s("axe")], "two facts holding one value are both kept");
+    model.apply(&trade("b_knife", "camp:b", "axe", "knife")).unwrap();
+    assert_eq!(model.facts_at("camp:b", "example:holds", &[]), vec![&s("axe"), &s("knife")], "one of them is changed");
+
+    // An objective needs one value.
+    let err = ProviderModel::from_permitted(&world, &observer, &frontier, &Assumptions::new(3).with_objective("camp:a", "example:owes")).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidSchema, "{err}");
+
+    // Facts from different revisions on one page are refused.
+    let mixed = MockWorld::new("r2", 10, vec![served("camp:a", "example:holds", s("axe"), "r1"), served("camp:a", "example:holds", s("rope"), "r2")]);
+    let err = ProviderModel::from_permitted(&mixed, &observer, &mixed.get_frontier("world").unwrap(), &Assumptions::new(3)).unwrap_err();
+    assert_eq!(err.code, ErrorCode::StaleCursor, "{err}");
+
+    assert_eq!(world.draws.get(), 0);
+    assert_eq!(world.queries.get(), 2, "the builds read the world, nothing else did");
 }

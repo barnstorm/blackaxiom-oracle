@@ -307,6 +307,11 @@ pub fn add_within_limits(current: i64, delta: i64, min: Option<i64>, max: Option
     Ok(next)
 }
 
+/// Whether the address holds no observed value: no fact, or one fact holding `Value::Unknown`.
+fn is_unknown_at(facts: &BTreeMap<FactKey, Vec<Value>>, key: &FactKey) -> bool {
+    matches!(facts.get(key).map(Vec::as_slice), None | Some([]) | Some([Value::Unknown]))
+}
+
 /// How a hypothetical action transforms a fact inside a `ProviderModel` (spec 15, OR-04).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum FactChange {
@@ -349,35 +354,45 @@ impl FactKey {
     }
 }
 
-/// The predicate a `ProviderAction` changes, with the arguments that pick out one fact among those that share the
-/// subject and predicate. From a string it names the predicate with no arguments, so `predicate: "coin".into()`
-/// addresses the fact it always did.
+/// The predicate a `ProviderAction` changes, with the arguments that pick out one address among those that share the
+/// subject and predicate, and, where the address holds several facts (a predicate of cardinality many, served with no
+/// arguments that tell them apart), the value of the one meant (`holding`). From a string it names the predicate with
+/// no arguments, so `predicate: "coin".into()` addresses the fact it always did.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FactPredicate {
     pub name: String,
     pub arguments: Vec<Value>,
+    /// The value of the fact meant, among the facts at the address; `None` names the address's only fact.
+    pub holding: Option<Value>,
 }
 
 impl FactPredicate {
     pub fn with_arguments(name: &str, arguments: Vec<Value>) -> Self {
-        FactPredicate { name: name.into(), arguments }
+        FactPredicate { name: name.into(), arguments, holding: None }
+    }
+
+    /// The fact at this address that holds `value`.
+    pub fn holding(mut self, value: Value) -> Self {
+        self.holding = Some(value);
+        self
     }
 }
 
 impl From<&str> for FactPredicate {
     fn from(name: &str) -> Self {
-        FactPredicate { name: name.into(), arguments: Vec::new() }
+        FactPredicate { name: name.into(), arguments: Vec::new(), holding: None }
     }
 }
 
 impl From<String> for FactPredicate {
     fn from(name: String) -> Self {
-        FactPredicate { name, arguments: Vec::new() }
+        FactPredicate { name, arguments: Vec::new(), holding: None }
     }
 }
 
 /// Typed hypothetical action evaluated inside a `ProviderModel`: it changes the one fact its subject and predicate
-/// (with the predicate's arguments) address. Never mutates the live provider.
+/// (with the predicate's arguments, and the value held where the address holds several facts) name. Never mutates the
+/// live provider.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ProviderAction {
     pub id: String,
@@ -483,7 +498,9 @@ pub struct ProviderModel {
     source_frontier: Frontier,
     frontier_scope: String,
     observer_id: String,
-    facts: BTreeMap<FactKey, Value>,
+    /// Every permitted fact, by address: one value, or several where the world holds several facts at one address
+    /// (in canonical order).
+    facts: BTreeMap<FactKey, Vec<Value>>,
     sampled_unknowns: BTreeMap<FactKey, Value>,
     unknown_pools: BTreeMap<FactKey, Vec<Value>>,
     actions: Vec<ProviderAction>,
@@ -499,7 +516,7 @@ pub struct ProviderModel {
 /// state"), its stream included.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ModelSnapshot {
-    facts: BTreeMap<FactKey, Value>,
+    facts: BTreeMap<FactKey, Vec<Value>>,
     sampled_unknowns: BTreeMap<FactKey, Value>,
     steps: u64,
     rng: BranchRng,
@@ -507,8 +524,13 @@ struct ModelSnapshot {
 
 impl ProviderModel {
     /// Builds a hypothetical model from permitted facts via `SharedQuery::Facts` at `frontier` for `observer` (OR-04).
-    /// Each fact is kept under its whole address, arguments included; a page that serves one address twice is refused
-    /// with `DuplicateConflict` rather than one value silently kept (spec 9: "Do not silently combine facts").
+    /// Every fact served is kept, under its whole address, arguments included. An address the page serves several
+    /// times holds several facts at one frontier (a predicate of cardinality many, which a world may serve with no
+    /// arguments that tell the facts apart): the model holds them all, in canonical order, and an action names the one
+    /// it changes by the value it holds (`FactPredicate::holding`). What spec 9 forbids is refused: "Do not silently
+    /// combine facts from different revisions": a page whose facts carry different revisions is refused with
+    /// `StaleCursor` (STALE_CONTEXT). An objective at an address holding several facts is refused with `InvalidSchema`:
+    /// it has no one value to score.
     pub fn from_permitted(
         provider: &dyn Provider,
         observer: &Observer,
@@ -520,31 +542,46 @@ impl ProviderModel {
             predicate: assumptions.predicate_filter.clone(),
         };
         let page = provider.query_at(Some(frontier), &query.to_value(), observer)?;
-        let mut facts = BTreeMap::new();
+        let mut facts: BTreeMap<FactKey, Vec<Value>> = BTreeMap::new();
+        let mut revision: Option<(String, FactKey)> = None;
         for item in &page.items {
             let fact = Fact::from_value(item)?;
             let key = FactKey::of(&fact);
-            if facts.insert(key.clone(), fact.value).is_some() {
-                return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("the provider served {} twice at one frontier", key.label())));
+            match &revision {
+                Some((rev, first)) if *rev != fact.revision => {
+                    return Err(NexusError::new(
+                        ErrorCode::StaleCursor,
+                        format!("STALE_CONTEXT: the page combines facts from revision {rev} ({}) and {} ({})", first.label(), fact.revision, key.label()),
+                    ));
+                }
+                Some(_) => {}
+                None => revision = Some((fact.revision.clone(), key.clone())),
             }
+            facts.entry(key).or_default().push(fact.value);
+        }
+        for values in facts.values_mut() {
+            values.sort();
         }
 
         let mut rng = BranchRng::seeded(assumptions.seed, "provider_root");
         let mut sampled_unknowns = BTreeMap::new();
         for (key, pool) in &assumptions.unknown_pools {
-            let is_unknown = match facts.get(key) {
-                None | Some(Value::Unknown) => true,
-                Some(_) => false,
-            };
-            if is_unknown && !pool.is_empty() {
+            if is_unknown_at(&facts, key) && !pool.is_empty() {
                 let idx = rng.below(pool.len() as u64) as usize;
                 sampled_unknowns.insert(key.clone(), pool[idx].clone());
             }
         }
 
-        // The objective is evaluated from an observed value or an assumption, never from an implicit zero (OR-04.T2).
+        // The objective is evaluated from an observed value or an assumption, never from an implicit zero (OR-04.T2),
+        // and from one value: an address holding several facts has none to score.
         if let Some(key) = &assumptions.objective_fact {
-            let observed = matches!(facts.get(key), Some(v) if *v != Value::Unknown);
+            if facts.get(key).is_some_and(|values| values.len() > 1) {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("the objective {} holds {} facts, not one value to score", key.label(), facts[key].len()),
+                ));
+            }
+            let observed = matches!(facts.get(key).map(Vec::as_slice), Some([v]) if *v != Value::Unknown);
             if !observed && !sampled_unknowns.contains_key(key) {
                 return Err(NexusError::new(
                     ErrorCode::UnknownReference,
@@ -605,9 +642,19 @@ impl ProviderModel {
         self.fact_at(subject, predicate, &[])
     }
 
-    /// Reads the observed permitted fact with these arguments.
+    /// Reads the observed permitted fact with these arguments: its value when the address holds one fact, `None` when
+    /// it holds none or several (see `facts_at`).
     pub fn fact_at(&self, subject: &str, predicate: &str, arguments: &[Value]) -> Option<&Value> {
-        self.facts.get(&FactKey::new(subject, predicate, arguments))
+        match self.facts.get(&FactKey::new(subject, predicate, arguments)).map(Vec::as_slice) {
+            Some([v]) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// The values of every observed permitted fact at this address, in canonical order: one, several where the world
+    /// holds several facts of the predicate for the subject, or none.
+    pub fn facts_at(&self, subject: &str, predicate: &str, arguments: &[Value]) -> Vec<&Value> {
+        self.facts.get(&FactKey::new(subject, predicate, arguments)).map_or_else(Vec::new, |values| values.iter().collect())
     }
 
     /// Reads a hypothetically sampled unknown drawn from `Assumptions::unknown_pools` (spec 15.1).
@@ -628,10 +675,12 @@ impl ProviderModel {
         self.effective(&FactKey::new(subject, predicate, arguments))
     }
 
+    /// The value of the address's one fact, or, for an unknown, its sample. `None` at an address holding several facts.
     fn effective(&self, key: &FactKey) -> Option<&Value> {
-        match self.facts.get(key) {
-            Some(Value::Unknown) | None => self.sampled_unknowns.get(key),
-            Some(v) => Some(v),
+        match self.facts.get(key).map(Vec::as_slice) {
+            None | Some([]) | Some([Value::Unknown]) => self.sampled_unknowns.get(key),
+            Some([v]) => Some(v),
+            Some(_) => None,
         }
     }
 
@@ -691,13 +740,36 @@ impl HypotheticalModel for ProviderModel {
             return Err(NexusError::new(ErrorCode::InvalidTransition, "hypothetical model has been released"));
         }
         let key = action.key();
+        // Which of the address's facts the action changes (OR-04.T1): the one holding the value it names, or, naming
+        // none, the address's only fact. A named value the address does not hold is an unknown reference; naming none
+        // at an address holding several facts does not say which, and is refused.
+        let held = self.facts.get(&key).map_or(0, Vec::len);
+        let member: Option<usize> = match &action.predicate.holding {
+            Some(v) => match self.facts.get(&key).and_then(|values| values.iter().position(|x| x == v)) {
+                Some(i) => Some(i),
+                None => {
+                    return Err(NexusError::new(
+                        ErrorCode::UnknownReference,
+                        format!("action {} names the {} fact holding {v:?}, which the model does not hold", action.id, key.label()),
+                    ));
+                }
+            },
+            None if held > 1 => {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidSchema,
+                    format!("action {} names {}, which holds {held} facts, without the value of the one it changes", action.id, key.label()),
+                ));
+            }
+            None => None,
+        };
         let next_val = match &action.change {
             FactChange::Set(v) => v.clone(),
             FactChange::Add { delta, min, max } => {
                 // Spec 15.1, OR-04.T2: "Unknown facts use explicit assumptions or sampling." The Add starts from
                 // the observed value or, for an unknown, from its sample; with neither there is no value to start
                 // from, and no implicit zero is assumed.
-                let cur = match self.effective(&key) {
+                let named = member.map(|i| &self.facts[&key][i]);
+                let cur = match named.filter(|v| **v != Value::Unknown).or_else(|| self.effective(&key)) {
                     None | Some(Value::Unknown) => {
                         return Err(NexusError::new(
                             ErrorCode::UnknownReference,
@@ -718,7 +790,16 @@ impl HypotheticalModel for ProviderModel {
             }
         };
         self.history.push(self.snapshot());
-        self.facts.insert(key, next_val);
+        match member {
+            Some(i) => {
+                let values = self.facts.get_mut(&key).expect("the named fact is held");
+                values[i] = next_val;
+                values.sort();
+            }
+            None => {
+                self.facts.insert(key, vec![next_val]);
+            }
+        }
         self.steps += 1;
         Ok(())
     }
@@ -741,11 +822,7 @@ impl HypotheticalModel for ProviderModel {
         self.history.push(self.snapshot());
         let mut drawn = BTreeMap::new();
         for (key, pool) in &self.unknown_pools {
-            let is_unknown = match self.facts.get(key) {
-                None | Some(Value::Unknown) => true,
-                Some(_) => false,
-            };
-            if is_unknown && !pool.is_empty() {
+            if is_unknown_at(&self.facts, key) && !pool.is_empty() {
                 let idx = self.rng.below(pool.len() as u64) as usize;
                 let val = pool[idx].clone();
                 self.sampled_unknowns.insert(key.clone(), val.clone());
@@ -759,7 +836,18 @@ impl HypotheticalModel for ProviderModel {
         let facts_map: BTreeMap<String, Value> = self
             .facts
             .iter()
-            .map(|(k, v)| (k.label(), v.clone()))
+            .filter_map(|(k, v)| match v.as_slice() {
+                [one] => Some((k.label(), one.clone())),
+                _ => None,
+            })
+            .collect();
+        // An address holding several facts, each value listed, in their own map so that no single fact's value (a
+        // list) can be read as several facts.
+        let multi_map: BTreeMap<String, Value> = self
+            .facts
+            .iter()
+            .filter(|(_, v)| v.len() > 1)
+            .map(|(k, v)| (k.label(), Value::List(v.clone())))
             .collect();
         let unknowns_map: BTreeMap<String, Value> = self
             .sampled_unknowns
@@ -778,6 +866,7 @@ impl HypotheticalModel for ProviderModel {
                 ]),
             ),
             ("facts", Value::Map(facts_map)),
+            ("multi_valued_facts", Value::Map(multi_map)),
             ("hypothetical_unknowns", Value::Map(unknowns_map)),
             ("steps", (self.steps as i64).into()),
             ("released", self.released.into()),
@@ -790,6 +879,7 @@ impl HypotheticalModel for ProviderModel {
         }
         self.facts
             .values()
+            .flatten()
             .filter_map(Value::as_int)
             .fold(0i64, |acc, v| acc.saturating_add(v))
             .saturating_mul(1000)
