@@ -5,7 +5,7 @@
 use nexus::{ErrorCode, NexusError, Provider, Status, Value};
 use oracle::algorithms::*;
 use oracle::protocol::*;
-use oracle::provider::HostCallbackProvider;
+use oracle::provider::{DecisionProvider, HostCallbackProvider};
 use oracle::runtime::DecisionRuntime;
 
 fn submit(rt: &mut DecisionRuntime, op: &str, provider_id: &str, ctx: &DecisionContext) -> nexus::Receipt {
@@ -349,4 +349,204 @@ fn a_job_budget_is_a_hard_limit_whatever_the_slice_size() {
     let data = slice.to_value();
     assert_eq!(data.get("remaining").and_then(|r| r.get("node_expansion")), Some(&Value::Int(1)));
     assert_eq!(WorkBudget::from_value(&data).unwrap(), slice);
+}
+
+/// A runtime with GOAP registered, as a host builds it before and after a restore.
+fn goap_runtime() -> DecisionRuntime {
+    let mut rt = DecisionRuntime::new(4);
+    rt.register_provider(Box::new(GoapProvider::new("native:goap", fire_actions()).unwrap())).unwrap();
+    rt
+}
+
+/// The runtime's checkpoint through `nexus::contract::Checkpoint`, written out as text and read back, as a host
+/// stores it, and restored into a fresh runtime with the provider registered again.
+fn through_a_checkpoint(rt: &DecisionRuntime) -> DecisionRuntime {
+    use nexus::contract::Checkpoint;
+    let text = nexus::json::encode(&Checkpoint::export_checkpoint(rt).unwrap());
+    let mut restored = goap_runtime();
+    Checkpoint::restore_checkpoint(&mut restored, &nexus::json::parse(&text).unwrap()).unwrap();
+    assert_eq!(Checkpoint::state_hash(&restored), Checkpoint::state_hash(rt), "the restore is exact");
+    restored
+}
+
+/// Advances a job until it leaves `partial`, with slices of `slice`, and returns the last result.
+fn run_out(rt: &mut DecisionRuntime, job: &str, slice: u64) -> DecisionResult {
+    for _ in 0..1000 {
+        let res = rt.advance_job(job, &WorkBudget::single("node_expansion", slice)).unwrap();
+        if res.status != JobStatus::Partial {
+            return res;
+        }
+    }
+    panic!("job {job} never finished");
+}
+
+/// OR-03.T3 across a checkpoint (spec 19: "A checkpoint shall contain ... job contexts ..., job status, continuation
+/// state, consumed budgets ..."; D-26: "Restore retains required jobs, budgets, provider state"; GEN-05). GOAP jobs are
+/// begun through `submit`, advanced partway, checkpointed through `nexus::contract::Checkpoint` (as text) and restored
+/// into a fresh runtime with GOAP registered again:
+/// - (a) a planning job restored after 1, 2 and 3 expansions completes `PLAN_FOUND` with the plan, the cost and the
+///   total `work_used` of its uninterrupted twin, and of the direct `plan_goap`;
+/// - (b) an infeasible job restored mid-search reads `PROVEN_INFEASIBLE` when its budget covers the proof (n) and
+///   `BUDGET_EXHAUSTED_NO_PROOF` with budget n - 1, as its uninterrupted twin does, the work never above the budget;
+/// - (c) a job of typed actions given as data (an `at_least` goal reached by bounded Adds from a declared default, a
+///   fact held `Unknown`) restored mid-search completes as its twin;
+/// - (d) the provider stays `ready`, and an unrelated GOAP job begun after the restore plans.
+#[test]
+fn a_goap_job_restored_mid_search_from_a_checkpoint_reaches_the_disposition_of_its_uninterrupted_twin() {
+    let used = |res: &DecisionResult| res.work_used.get("node_expansion").copied().unwrap_or(0);
+    let initial = || GoapState::from([("has_axe".into(), false.into()), ("has_wood".into(), false.into()), ("warm".into(), false.into())]);
+
+    // (a) A plan.
+    let direct = plan_goap(initial(), warm(), fire_actions(), 1_000_000).unwrap();
+    let GoapOutcome::Solved { plan, cost, expansions } = direct else { panic!("{direct:?}") };
+    for at in 1..=3u64 {
+        let mut rt = goap_runtime();
+        submit(&mut rt, "op:plan", "native:goap", &planning_job("job:plan", warm(), 100));
+        for _ in 0..at {
+            let res = rt.advance_job("job:plan", &WorkBudget::single("node_expansion", 1)).unwrap();
+            assert_eq!(res.status, JobStatus::Partial, "{res:?}");
+        }
+        let mut twin = rt.clone();
+        let mut restored = through_a_checkpoint(&rt);
+        assert_eq!(restored.provider_lifecycle("native:goap"), Some(ProviderLifecycle::Ready));
+        let after = run_out(&mut restored, "job:plan", 100);
+        let expected = run_out(&mut twin, "job:plan", 100);
+        assert_eq!(after, expected, "restored after {at}: the same result as the uninterrupted twin");
+        assert_eq!((after.status, after.reason_code.as_str()), (JobStatus::Completed, "PLAN_FOUND"));
+        let steps: Vec<String> = after.proposal.get("steps").and_then(Value::as_list).unwrap().iter().map(|s| s.as_str().unwrap().to_string()).collect();
+        assert_eq!((steps, after.proposal.get("cost").and_then(Value::as_int), used(&after)), (plan.clone(), Some(cost), expansions), "and the direct search's");
+        let receipt = restored.status("op:plan").unwrap();
+        assert_eq!((receipt.status, receipt.code, detail(&receipt, "reason_code").as_deref()), (Status::Completed, None, Some("PLAN_FOUND")));
+        assert_eq!(restored.provider_lifecycle("native:goap"), Some(ProviderLifecycle::Ready));
+    }
+
+    // (b) An infeasible problem whose proof takes n expansions.
+    let fly = || GoapState::from([("can_fly".into(), true.into())]);
+    let n = match plan_goap(initial(), fly(), fire_actions(), 1_000_000).unwrap() {
+        GoapOutcome::ProvenInfeasible { expansions } => expansions,
+        other => panic!("{other:?}"),
+    };
+    assert!(n >= 3, "{n}");
+    for (budget, proven) in [(n - 1, false), (n, true)] {
+        for at in [1, 2] {
+            let job = format!("job:fly:{budget}:{at}");
+            let mut rt = goap_runtime();
+            submit(&mut rt, &format!("op:{job}"), "native:goap", &planning_job(&job, fly(), budget));
+            for _ in 0..at {
+                assert_eq!(rt.advance_job(&job, &WorkBudget::single("node_expansion", 1)).unwrap().status, JobStatus::Partial);
+            }
+            let mut twin = rt.clone();
+            let mut restored = through_a_checkpoint(&rt);
+            let res = run_out(&mut restored, &job, 100);
+            assert_eq!(res, run_out(&mut twin, &job, 100), "budget {budget}, restored after {at}");
+            assert!(used(&res) <= budget);
+            let receipt = restored.status(&format!("op:{job}")).unwrap();
+            if proven {
+                assert_eq!((res.status, res.kind, res.reason_code.as_str(), used(&res)), (JobStatus::Completed, ResultKind::NoDecision, "PROVEN_INFEASIBLE", n));
+                assert_eq!((receipt.status, receipt.code), (Status::Completed, None));
+            } else {
+                assert_eq!((res.status, res.reason_code.as_str(), used(&res)), (JobStatus::BudgetExhausted, "BUDGET_EXHAUSTED_NO_PROOF", n - 1));
+                assert_eq!((receipt.status, receipt.code), (Status::Failed, Some(ErrorCode::WorkLimitReached)));
+            }
+            assert_eq!(restored.provider_lifecycle("native:goap"), Some(ProviderLifecycle::Ready));
+        }
+    }
+
+    // (c) Typed actions as data, a default and an unknown.
+    let add = |id: &str, cost: i64, delta: i64| GoapAction {
+        id: id.into(),
+        cost,
+        preconditions: vec![Condition::AtLeast("coin".into(), 0)],
+        effects: vec![
+            Effect::Add { fact: "wood".into(), delta, min: Some(0), max: Some(9), default: Some(0) },
+            Effect::Add { fact: "coin".into(), delta: -1, min: Some(0), max: None, default: None },
+        ],
+        requires_present: false,
+    };
+    let mut ctx = DecisionContext::new("job:typed", "agent:7", DecisionStage::Planning, 1, 1);
+    ctx.payload = Value::map([
+        ("initial", Value::map([("coin", Value::Int(5)), ("weather", Value::Unknown)])),
+        ("goal", Value::List(vec![Condition::AtLeast("wood".into(), 5).to_value()])),
+        ("actions", Value::List(vec![add("gather", 1, 1).to_value(), add("haul", 3, 2).to_value(), add("cart", 7, 5).to_value()])),
+    ]);
+    ctx.budget = WorkBudget::single("node_expansion", 500);
+    let mut rt = goap_runtime();
+    submit(&mut rt, "op:typed", "native:goap", &ctx);
+    for _ in 0..2 {
+        assert_eq!(rt.advance_job("job:typed", &WorkBudget::single("node_expansion", 1)).unwrap().status, JobStatus::Partial);
+    }
+    let mut twin = rt.clone();
+    let mut restored = through_a_checkpoint(&rt);
+    let res = run_out(&mut restored, "job:typed", 3);
+    assert_eq!(res, run_out(&mut twin, "job:typed", 3));
+    assert_eq!((res.status, res.reason_code.as_str()), (JobStatus::Completed, "PLAN_FOUND"), "{res:?}");
+
+    // (d) An unrelated job after the restore.
+    submit(&mut restored, "op:fresh", "native:goap", &planning_job("job:fresh", warm(), 100));
+    let fresh = run_out(&mut restored, "job:fresh", 100);
+    assert_eq!((fresh.status, fresh.reason_code.as_str()), (JobStatus::Completed, "PLAN_FOUND"));
+    assert_eq!(restored.provider_lifecycle("native:goap"), Some(ProviderLifecycle::Ready));
+}
+
+/// The search continuation's data form and its refusals (spec 19: "A provider shall support explicit state migration
+/// or rejection of incompatible checkpoints"; GEN-06): a `GoapSearch` read back from `to_value` after every number of
+/// expansions continues expansion for expansion as the original; GOAP's provider state names its schema in the
+/// descriptor (`state_schema`); a checkpoint whose GOAP state is of another schema, or malformed, is refused
+/// `INVALID_SCHEMA` and the runtime it was restored into is left as it was.
+#[test]
+fn the_goap_continuation_reads_back_exactly_and_an_incompatible_one_is_refused() {
+    use nexus::contract::Checkpoint;
+    let initial = GoapState::from([("has_axe".into(), false.into()), ("has_wood".into(), false.into()), ("warm".into(), false.into())]);
+    for goal in [warm(), GoapState::from([("can_fly".into(), true.into())])] {
+        for at in 0..6 {
+            let mut search = GoapSearch::new(initial.clone(), goal.clone(), fire_actions()).unwrap();
+            search.step(at);
+            let mut read = GoapSearch::from_value(&nexus::json::parse(&nexus::json::encode(&search.to_value())).unwrap()).unwrap();
+            assert_eq!(read.to_value(), search.to_value());
+            for _ in 0..8 {
+                assert_eq!(read.step(1), search.step(1), "after {at} expansions");
+                assert_eq!(read.expansions, search.expansions);
+            }
+        }
+    }
+
+    let provider = GoapProvider::new("native:goap", fire_actions()).unwrap();
+    assert_eq!(provider.descriptor().state_schema.as_deref(), Some(GOAP_PROVIDER_STATE));
+    assert!(provider.descriptor().checkpoint_supported);
+
+    // A host provider beside GOAP, restored before it (providers restore in id order), so a refusal of GOAP's state
+    // must also leave the host provider's state as it was.
+    let with_host = || {
+        let mut rt = goap_runtime();
+        let host = HostCallbackProvider::new("host:nav", &[DecisionStage::ActionSelection], |ctx, _| {
+            Ok(DecisionResult::no_decision(ctx, &format!("res:{}", ctx.job_id), "NOTHING_TO_DO"))
+        })
+        .unwrap();
+        rt.register_provider(Box::new(host)).unwrap();
+        rt
+    };
+    let mut rt = with_host();
+    submit(&mut rt, "op:plan", "native:goap", &planning_job("job:plan", warm(), 100));
+    rt.advance_job("job:plan", &WorkBudget::single("node_expansion", 1)).unwrap();
+    submit(&mut rt, "op:nav", "host:nav", &DecisionContext::new("job:nav", "agent:2", DecisionStage::ActionSelection, 1, 1));
+    let cp = Checkpoint::export_checkpoint(&rt).unwrap();
+    for (what, state) in [
+        ("another schema", Value::map([("schema", "oracle:goap_state@0".into()), ("jobs", Value::List(vec![]))])),
+        ("a malformed search", Value::map([("schema", GOAP_PROVIDER_STATE.into()), ("jobs", Value::List(vec![Value::map([("context", planning_job("job:plan", warm(), 100).to_value()), ("search", Value::map([("open", Value::Int(3))]))])]))])),
+    ] {
+        let mut body = cp.get("body").unwrap().clone();
+        let Value::Map(m) = &mut body else { panic!() };
+        let Some(Value::Map(states)) = m.get_mut("provider_states") else { panic!() };
+        states.insert("native:goap".into(), state);
+        let bad_cp = Value::map([("checksum", nexus::json::hash(&body).as_str().into()), ("body", body)]);
+        let mut other = with_host();
+        submit(&mut other, "op:mine", "native:goap", &planning_job("job:mine", warm(), 100));
+        submit(&mut other, "op:own", "host:nav", &DecisionContext::new("job:own", "agent:3", DecisionStage::ActionSelection, 1, 1));
+        let before = Checkpoint::state_hash(&other);
+        let err = Checkpoint::restore_checkpoint(&mut other, &bad_cp).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidSchema, "{what}: {err}");
+        assert_eq!(Checkpoint::state_hash(&other), before, "{what}: the runtime is left as it was");
+        assert_eq!(run_out(&mut other, "job:mine", 100).reason_code, "PLAN_FOUND", "{what}: its own job still plans");
+        assert_eq!(other.advance_job("job:own", &WorkBudget::single("candidate_evaluation", 1)).unwrap().reason_code, "NOTHING_TO_DO", "{what}: the host provider kept its job");
+    }
 }

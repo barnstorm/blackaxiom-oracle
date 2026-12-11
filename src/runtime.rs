@@ -1069,9 +1069,10 @@ impl DecisionRuntime {
     /// Restores a checkpoint of version 2, or of version 1 by an explicit migration (spec 19: "A provider shall support
     /// explicit state migration or rejection of incompatible checkpoints"): a version 1 body has no queue, triggers,
     /// priorities, work used, confirmed outcomes, frontiers, journal or receipts, and they restore empty, the clock at
-    /// 0 and the sequence for new jobs past every job id the body holds. Any other version is refused. The whole body
-    /// is read before anything is written, so a malformed one leaves the runtime as it was; then each registered
-    /// provider's state is restored, then the runtime's.
+    /// 0 and the sequence for new jobs past every job id the body holds. Any other version is refused. The restore is
+    /// all-or-nothing: the whole body is read, and every registered provider's state restored into a copy of it,
+    /// before anything is written, so a malformed body, or a provider that refuses its state, leaves the runtime and
+    /// every provider as they were.
     pub fn restore_checkpoint(&mut self, cp: &Value) -> Result<()> {
         let body = req(cp, "body")?;
         let checksum = req_str(cp, "checksum")?;
@@ -1153,13 +1154,17 @@ impl DecisionRuntime {
                 .unwrap_or(0),
         };
 
+        // Each provider restores into a copy, and the copies replace the registered providers only when every one
+        // took its state, so a provider that refuses its state leaves every provider, and the runtime, as they were.
+        let mut providers = self.providers.clone();
         if let Some(ps) = body.get("provider_states").and_then(Value::as_map) {
             for (id, st) in ps {
-                if let Some(reg) = self.providers.get_mut(id) {
+                if let Some(reg) = providers.get_mut(id) {
                     reg.provider.restore_state(st)?;
                 }
             }
         }
+        self.providers = providers;
         self.seed = seed;
         self.leases = leases;
         self.jobs = jobs;

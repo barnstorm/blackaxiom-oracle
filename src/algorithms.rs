@@ -644,6 +644,122 @@ impl GoapSearch {
     }
 }
 
+impl GoapOutcome {
+    /// As data: `{kind: solved, plan, cost, expansions}`, `{kind: proven_infeasible, expansions}` or
+    /// `{kind: budget_exhausted, expansions}`.
+    pub fn to_value(&self) -> Value {
+        match self {
+            GoapOutcome::Solved { plan, cost, expansions } => Value::map([
+                ("kind", "solved".into()),
+                ("plan", Value::List(plan.iter().map(|s| s.as_str().into()).collect())),
+                ("cost", Value::Int(*cost)),
+                ("expansions", Value::Int(*expansions as i64)),
+            ]),
+            GoapOutcome::ProvenInfeasible { expansions } => {
+                Value::map([("kind", "proven_infeasible".into()), ("expansions", Value::Int(*expansions as i64))])
+            }
+            GoapOutcome::BudgetExhausted { expansions } => {
+                Value::map([("kind", "budget_exhausted".into()), ("expansions", Value::Int(*expansions as i64))])
+            }
+        }
+    }
+
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let expansions = count(v, "expansions")?;
+        match v.get("kind").and_then(Value::as_str) {
+            Some("solved") => Ok(GoapOutcome::Solved {
+                plan: strings(v.get("plan"), "a solved outcome's plan")?,
+                cost: v.get("cost").and_then(Value::as_int).ok_or_else(|| bad("a solved outcome has an integer cost"))?,
+                expansions,
+            }),
+            Some("proven_infeasible") => Ok(GoapOutcome::ProvenInfeasible { expansions }),
+            Some("budget_exhausted") => Ok(GoapOutcome::BudgetExhausted { expansions }),
+            _ => Err(bad(&format!("not a GOAP outcome: {v:?}"))),
+        }
+    }
+}
+
+/// A non-negative integer under `key`.
+fn count(v: &Value, key: &str) -> Result<u64> {
+    match v.get(key) {
+        Some(Value::Int(n)) if *n >= 0 => Ok(*n as u64),
+        other => Err(bad(&format!("{key} must be a non-negative integer, not {other:?}"))),
+    }
+}
+
+/// A list of strings, or the refusal naming `what`.
+fn strings(v: Option<&Value>, what: &str) -> Result<Vec<String>> {
+    v.and_then(Value::as_list)
+        .ok_or_else(|| bad(&format!("{what} is a list of strings")))?
+        .iter()
+        .map(|s| s.as_str().map(str::to_string).ok_or_else(|| bad(&format!("{what} is a list of strings"))))
+        .collect()
+}
+
+/// A GOAP state as data: the map of its facts.
+fn state_from_value(v: Option<&Value>) -> Result<GoapState> {
+    v.and_then(Value::as_map).cloned().ok_or_else(|| bad("a GOAP state is a map of facts"))
+}
+
+impl GoapSearch {
+    /// The search's continuation as data (spec 19: a checkpoint holds the "continuation state"): the actions in the
+    /// order the search tries them, the goal, the open set in its order (`{f, g, path, state}` each), the best cost
+    /// found to each state (`{state, g}` each), the expansions spent and the outcome once there is one. `from_value`
+    /// reads it back into a search that continues exactly where this one stands: the same expansions in the same
+    /// order, so a restored search reaches the plan, the proof or the exhaustion the uninterrupted one reaches.
+    pub fn to_value(&self) -> Value {
+        Value::map([
+            ("actions", Value::List(self.actions.iter().map(GoapAction::to_value).collect())),
+            ("goal", Value::List(self.goal.conditions().iter().map(Condition::to_value).collect())),
+            (
+                "open",
+                Value::List(
+                    self.open
+                        .iter()
+                        .map(|(f, g, path, state)| {
+                            Value::map([
+                                ("f", Value::Int(*f)),
+                                ("g", Value::Int(*g)),
+                                ("path", Value::List(path.iter().map(|s| s.as_str().into()).collect())),
+                                ("state", Value::Map(state.clone())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "best_g",
+                Value::List(self.best_g.iter().map(|(state, g)| Value::map([("state", Value::Map(state.clone())), ("g", Value::Int(*g))])).collect()),
+            ),
+            ("expansions", Value::Int(self.expansions as i64)),
+            ("finished", self.finished.as_ref().map_or(Value::Null, GoapOutcome::to_value)),
+        ])
+    }
+
+    /// From `to_value`'s form. The actions and the goal are validated as `GoapSearch::new` validates them; anything
+    /// malformed is refused with `InvalidSchema`.
+    pub fn from_value(v: &Value) -> Result<Self> {
+        let list = |k: &str| v.get(k).and_then(Value::as_list).ok_or_else(|| bad(&format!("a GOAP search's {k} is a list")));
+        let actions = list("actions")?.iter().map(GoapAction::from_value).collect::<Result<Vec<_>>>()?;
+        let goal = Goal(list("goal")?.iter().map(Condition::from_value).collect::<Result<Vec<_>>>()?);
+        let int = |e: &Value, k: &str| e.get(k).and_then(Value::as_int).ok_or_else(|| bad(&format!("a GOAP search entry's {k} is an integer")));
+        let mut open = BTreeSet::new();
+        for e in list("open")? {
+            open.insert((int(e, "f")?, int(e, "g")?, strings(e.get("path"), "a GOAP search entry's path")?, state_from_value(e.get("state"))?));
+        }
+        let mut best_g = BTreeMap::new();
+        for e in list("best_g")? {
+            best_g.insert(state_from_value(e.get("state"))?, int(e, "g")?);
+        }
+        validate_problem(&GoapState::new(), goal.conditions(), &actions)?;
+        let finished = match v.get("finished") {
+            None | Some(Value::Null) => None,
+            Some(o) => Some(GoapOutcome::from_value(o)?),
+        };
+        Ok(GoapSearch { actions, goal, open, best_g, expansions: count(v, "expansions")?, finished })
+    }
+}
+
 /// The admissible heuristic (spec 16.1: "bounded search with an admissible heuristic when optimality is
 /// requested"): zero, so the search is uniform-cost by action cost and the first goal state popped is a
 /// minimum-cost one, with zero-cost actions and with actions that take several goal facts at once. A count
@@ -675,7 +791,14 @@ fn goal_from_value(v: Option<&Value>) -> Result<Goal> {
 /// tick)`; a resource as a fact spent by an Add with `min: 0`). Published in `schemas/goap_planning_context.md`.
 pub const GOAP_PLANNING_CONTEXT: &str = "oracle:goap_planning_context@1";
 
-/// Resumable GOAP `DecisionProvider` (Phase 3 / D-14). Its context is `GOAP_PLANNING_CONTEXT`.
+/// The schema of `GoapProvider`'s exported state (spec 7: a descriptor's `state_schema`): `{schema, jobs: [{context,
+/// search}]}`, each job's context and its search's continuation (`GoapSearch::to_value`).
+pub const GOAP_PROVIDER_STATE: &str = "oracle:goap_state@1";
+
+/// Resumable GOAP `DecisionProvider` (Phase 3 / D-14). Its context is `GOAP_PLANNING_CONTEXT`. Its jobs survive a
+/// checkpoint (spec 19, D-26): `export_state` writes each job's context and search continuation, and `restore_state`
+/// reads them back, so a job mid-search at a checkpoint continues after a restore to the disposition it would have
+/// reached.
 #[derive(Clone)]
 pub struct GoapProvider {
     desc: ProviderDescriptor,
@@ -689,6 +812,7 @@ impl GoapProvider {
         desc.resumable = true;
         desc.work_units = vec!["node_expansion".into()];
         desc.context_schemas = vec![GOAP_PLANNING_CONTEXT.into()];
+        desc.state_schema = Some(GOAP_PROVIDER_STATE.into());
         Ok(GoapProvider { desc, actions, jobs: BTreeMap::new() })
     }
 }
@@ -796,6 +920,39 @@ impl DecisionProvider for GoapProvider {
 
     fn cancel(&mut self, job_id: &str) -> Result<()> {
         self.jobs.remove(job_id);
+        Ok(())
+    }
+
+    /// `{schema: GOAP_PROVIDER_STATE, jobs: [{context, search}]}` (spec 19: "job contexts ..., continuation state").
+    fn export_state(&self) -> Value {
+        Value::map([
+            ("schema", GOAP_PROVIDER_STATE.into()),
+            (
+                "jobs",
+                Value::List(self.jobs.values().map(|(ctx, search)| Value::map([("context", ctx.to_value()), ("search", search.to_value())])).collect()),
+            ),
+        ])
+    }
+
+    /// Reads `export_state`'s form whole before replacing the jobs, so a malformed state changes nothing. A state of
+    /// another schema is refused with `InvalidSchema` (spec 19: "A provider shall support explicit state migration or
+    /// rejection of incompatible checkpoints"); `Null`, a checkpoint with no GOAP state, restores no jobs.
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        if *state == Value::Null {
+            self.jobs.clear();
+            return Ok(());
+        }
+        match state.get("schema").and_then(Value::as_str) {
+            Some(GOAP_PROVIDER_STATE) => {}
+            other => return Err(bad(&format!("GOAP provider state of schema {other:?} is not {GOAP_PROVIDER_STATE}"))),
+        }
+        let mut jobs = BTreeMap::new();
+        for j in state.get("jobs").and_then(Value::as_list).ok_or_else(|| bad("GOAP provider state lists its jobs"))? {
+            let ctx = DecisionContext::from_value(j.get("context").ok_or_else(|| bad("a GOAP job has its context"))?)?;
+            let search = GoapSearch::from_value(j.get("search").ok_or_else(|| bad("a GOAP job has its search"))?)?;
+            jobs.insert(ctx.job_id.clone(), (ctx, search));
+        }
+        self.jobs = jobs;
         Ok(())
     }
 
