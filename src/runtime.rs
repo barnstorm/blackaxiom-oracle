@@ -267,15 +267,29 @@ impl DecisionRuntime {
         if let Some(old) = self.leases.get_mut(&key) {
             old.active = false;
         }
-        // Cancel any non-terminal jobs for this subject
+        // Cancel the non-terminal jobs of this subject in this scope, and only those: a lease is "permission to supply
+        // decisions for a subject and scope", and the epoch of no other scope changed (spec 6.2: "Suspend new jobs in
+        // the affected scope"; spec 11.2: "Cancel obsolete jobs when the decision epoch changes"). Each cancellation is
+        // journaled, as the queue's are below.
         let to_cancel: Vec<String> = self
             .jobs
             .iter()
-            .filter(|(_, j)| j.context.subject_id == subject_id && !j.status.is_terminal())
+            .filter(|(_, j)| j.context.subject_id == subject_id && j.context.stage.as_str() == scope && !j.status.is_terminal())
             .map(|(id, _)| id.clone())
             .collect();
         for jid in to_cancel {
             let _ = self.cancel_job(&jid);
+            if let Some(j) = self.jobs.get(&jid) {
+                self.traces.push(DecisionTrace {
+                    job_id: jid.clone(),
+                    subject_id: j.context.subject_id.clone(),
+                    provider_id: j.provider_id.clone(),
+                    context_hash: j.context_hash.clone(),
+                    result_id: String::new(),
+                    status: JobStatus::Cancelled,
+                    reason_code: "REVOKED_EPOCH".into(),
+                });
+            }
         }
         // Cancel any obsolete queued jobs for this subject/scope (spec 11.2).
         let mut kept = Vec::with_capacity(self.queue.len());

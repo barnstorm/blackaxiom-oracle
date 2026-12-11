@@ -534,3 +534,147 @@ fn with_the_lease_revoked_and_no_holder_an_unexpected_outcome_queues_no_reevalua
     let r = restored.submit(&intent("op:begin:b", messages::BEGIN, Value::map([("provider_id", "host:new".into()), ("context", ctx.to_value())]))).unwrap();
     assert_eq!(r.status, Status::Accepted, "{r:?}");
 }
+
+/// A decision lease is "permission to supply decisions for a subject and scope" (spec 6.2), so its transfer touches
+/// that scope alone: "Suspend new jobs in the affected scope", and "Cancel obsolete jobs when the decision epoch
+/// changes" (spec 11.2) cancels the jobs of the scope whose epoch changed, journaled, and no other (OR-02.T3; GEN-05:
+/// no unauthorized state change). `agent.1` holds two leases: `planning`, held by `native:goap`, with a GOAP job that
+/// carries an `unexpected_outcome` trigger and has run one expansion (`partial`); and `action_selection`, held by
+/// `host:old`, with one job running and one queued. `action_selection` is transferred to `host:new`. Then, all
+/// through the contract:
+/// - the planning job is not cancelled: its receipt still reads running, and advanced one expansion at a time it
+///   reaches `PLAN_FOUND` with every slice's result equal to its twin's, a runtime with no second scope and no
+///   transfer;
+/// - both of `host:old`'s `action_selection` jobs are cancelled and journaled `decision.cancelled` with
+///   `REVOKED_EPOCH`, and the running one can no longer be advanced; the planning job has no such entry;
+/// - an unexpected outcome for the planning job is reevaluated by the planning lease's holder, `native:goap`, at the
+///   planning epoch 1; and a second `action_selection` transfer while that reevaluation is partial leaves it alone
+///   too: it completes with `PLAN_FOUND` and nothing of it is cancelled.
+#[test]
+fn a_lease_transfer_in_one_scope_cancels_and_journals_that_scopes_jobs_and_leaves_the_subjects_other_scopes_alone() {
+    let fire = vec![
+        GoapAction::exact("get_axe", 1, GoapState::new(), GoapState::from([("has_axe".into(), true.into())])),
+        GoapAction::exact("chop_wood", 2, GoapState::from([("has_axe".into(), true.into())]), GoapState::from([("has_wood".into(), true.into())])),
+        GoapAction::exact("build_fire", 1, GoapState::from([("has_wood".into(), true.into())]), GoapState::from([("warm".into(), true.into())])),
+    ];
+    let fresh = || {
+        let mut rt = DecisionRuntime::new(47);
+        rt.register_provider(Box::new(GoapProvider::new("native:goap", fire.clone()).unwrap())).unwrap();
+        rt.register_provider(Box::new(signed_navigator("host:old"))).unwrap();
+        rt.register_provider(Box::new(signed_navigator("host:new"))).unwrap();
+        assert_eq!(rt.grant_lease("agent.1", "planning", "native:goap").unwrap().epoch, 1);
+        rt
+    };
+    let one_expansion = || Value::map([("node_expansion", Value::Int(1))]);
+    let step = |rt: &mut DecisionRuntime, op: &str, tick: i64| -> Vec<Value> {
+        let params = Value::map([("tick", Value::Int(tick)), ("max_jobs", Value::Int(4)), ("budget", one_expansion())]);
+        let r = rt.submit(&intent(op, messages::ADVANCE, params)).unwrap();
+        assert_eq!(r.status, Status::Completed, "{r:?}");
+        oracle(&r, "results").and_then(Value::as_list).map(<[Value]>::to_vec).unwrap()
+    };
+    let advance_job = |rt: &mut DecisionRuntime, op: &str, job: &str| -> Receipt {
+        rt.submit(&intent(op, messages::ADVANCE, Value::map([("job_id", job.into()), ("budget", one_expansion())]))).unwrap()
+    };
+    let first_result = |r: &Receipt| oracle(r, "results").and_then(Value::as_list).and_then(|l| l.first()).cloned().unwrap_or_else(|| panic!("{r:?}"));
+    let str_of = |v: &Value, k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
+    let cancelled = |rt: &DecisionRuntime| -> Vec<(String, String)> {
+        let filter = EventFilter { event_type: Some("decision.cancelled".into()), ..EventFilter::any() };
+        let page = rt.read_events(nexus::journal::DECISION, 0, None, &filter, &Observer::unrestricted("host"), 100).unwrap();
+        page.events.iter().map(|e| (str_of(&e.payload, "job_id").unwrap_or_default(), str_of(&e.payload, "reason_code").unwrap_or_default())).collect()
+    };
+
+    let mut plan_ctx = DecisionContext::new("job:plan", "agent.1", DecisionStage::Planning, 1, 1);
+    plan_ctx.payload = Value::map([
+        ("initial", Value::Map(GoapState::from([("has_axe".into(), false.into()), ("has_wood".into(), false.into()), ("warm".into(), false.into())]))),
+        ("goal", Value::Map(GoapState::from([("warm".into(), true.into())]))),
+    ]);
+    let trigger = Value::List(vec![Value::map([("unexpected_outcome", "warm".into())])]);
+    let plan_begin = Value::map([("provider_id", "native:goap".into()), ("context", plan_ctx.to_value()), ("triggers", trigger)]);
+
+    let mut rt = fresh();
+    let mut twin = fresh();
+    assert_eq!(rt.grant_lease("agent.1", "action_selection", "host:old").unwrap().epoch, 1);
+    for r in [&mut rt, &mut twin] {
+        assert_eq!(r.submit(&intent("op:plan", messages::BEGIN, plan_begin.clone())).unwrap().status, Status::Accepted);
+        let ran = step(r, "op:step:1", 1);
+        assert_eq!((ran.len(), str_of(&ran[0], "status").as_deref()), (1, Some("partial")), "{ran:?}");
+    }
+
+    // host:old's action_selection jobs: one begun at once (running), one scheduled for later (queued).
+    let act = |job: &str| DecisionContext::new(job, "agent.1", DecisionStage::ActionSelection, 1, 1).to_value();
+    let running = rt.submit(&intent("op:act", messages::BEGIN, Value::map([("provider_id", "host:old".into()), ("context", act("job:act"))]))).unwrap();
+    assert_eq!(running.status, Status::Accepted, "{running:?}");
+    assert_eq!(rt.status("op:act").unwrap().status, Status::Running);
+    let queued = Value::map([("provider_id", "host:old".into()), ("context", act("job:act:later")), ("due_tick", Value::Int(9))]);
+    assert_eq!(rt.submit(&intent("op:act:later", messages::BEGIN, queued)).unwrap().status, Status::Accepted);
+    assert_eq!(rt.status("op:act:later").unwrap().status, Status::Queued);
+
+    assert_eq!(rt.transfer_lease("agent.1", "action_selection", "host:new").unwrap().epoch, 2);
+
+    // The transferred scope's jobs are cancelled, and journaled.
+    assert_eq!(rt.status("op:act").unwrap().status, Status::Cancelled);
+    assert_eq!(rt.status("op:act:later").unwrap().status, Status::Cancelled);
+    let mut journaled = cancelled(&rt);
+    journaled.sort();
+    assert_eq!(
+        journaled,
+        vec![("job:act".to_string(), "REVOKED_EPOCH".to_string()), ("job:act:later".to_string(), "REVOKED_EPOCH".to_string())],
+        "each cancelled job of the transferred scope is journaled, and nothing else"
+    );
+    let refused = advance_job(&mut rt, "op:act:adv", "job:act");
+    assert_eq!((refused.status, refused.code), (Status::Rejected, Some(ErrorCode::InvalidTransition)), "{refused:?}");
+
+    // The planning job is untouched: it runs on to its twin's plan, slice by slice.
+    assert_eq!(rt.status("op:plan").unwrap().status, Status::Running, "the planning job is not cancelled");
+    let mut slices = 0;
+    loop {
+        slices += 1;
+        let op = format!("op:plan:{slices}");
+        let (mine, theirs) = (advance_job(&mut rt, &op, "job:plan"), advance_job(&mut twin, &op, "job:plan"));
+        assert_eq!(mine.status, Status::Completed, "{mine:?}");
+        assert_eq!(first_result(&mine), first_result(&theirs), "slice {slices} differs from the twin's");
+        if rt.status("op:plan").unwrap().status == Status::Completed {
+            break;
+        }
+        assert!(slices < 50);
+    }
+    assert_eq!(twin.status("op:plan").unwrap().status, Status::Completed);
+    assert_eq!(oracle(&rt.status("op:plan").unwrap(), "reason_code"), Some(&Value::from("PLAN_FOUND")));
+    assert!(cancelled(&rt).iter().all(|(job, _)| job != "job:plan"));
+
+    // An unexpected outcome for the planning job is reevaluated by the planning lease's holder at the planning epoch.
+    let params = Value::map([
+        ("provider_id", "native:goap".into()),
+        ("outcome_id", "out:plan".into()),
+        ("job_id", "job:plan".into()),
+        ("subject_id", "agent.1".into()),
+        ("outcome", "cold".into()),
+    ]);
+    let applied = rt.submit(&intent("op:out:plan", messages::OUTCOME, params)).unwrap();
+    assert_eq!(oracle(&applied, "applied"), Some(&Value::Bool(true)), "{applied:?}");
+    assert_eq!(queue_depth(&rt), 1, "the unexpected outcome queues a reevaluation");
+    let re = step(&mut rt, "op:step:2", 2);
+    assert_eq!(re.len(), 1, "{re:?}");
+    assert_eq!((str_of(&re[0], "status").as_deref(), re[0].get("decision_epoch").and_then(Value::as_int)), (Some("partial"), Some(1)));
+    let reeval = str_of(&re[0], "job_id").unwrap();
+    assert_ne!(reeval, "job:plan");
+
+    // Another action_selection transfer while the reevaluation is partial leaves it alone as well.
+    assert_eq!(rt.transfer_lease("agent.1", "action_selection", "host:old").unwrap().epoch, 3);
+    let mut slices = 0;
+    let last = loop {
+        slices += 1;
+        let r = advance_job(&mut rt, &format!("op:re:{slices}"), &reeval);
+        assert_eq!(r.status, Status::Completed, "the reevaluation is not cancelled: {r:?}");
+        let res = first_result(&r);
+        if str_of(&res, "status").as_deref() == Some("completed") {
+            break res;
+        }
+        assert!(slices < 50);
+    };
+    assert_eq!(str_of(&last, "reason_code").as_deref(), Some("PLAN_FOUND"));
+    let ran_by: Vec<_> = rt.traces().iter().filter(|t| t.job_id == reeval).map(|t| (t.provider_id.clone(), t.status)).collect();
+    assert!(!ran_by.is_empty());
+    assert!(ran_by.iter().all(|(p, s)| p == "native:goap" && *s != oracle::protocol::JobStatus::Cancelled), "{ran_by:?}");
+    assert!(cancelled(&rt).iter().all(|(job, _)| job != &reeval));
+}

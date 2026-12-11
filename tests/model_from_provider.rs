@@ -415,8 +415,8 @@ fn fact_with(subject: &str, predicate: &str, arguments: Vec<Value>, value: i64) 
 /// each under its own address. An action names the fact it changes by subject, predicate and arguments
 /// (`FactPredicate::with_arguments`): taking an axe changes `holds(axe)` only, and an action whose predicate is a plain
 /// string changes the fact with no arguments only. A sequence of the two is evaluated and undone step by step. An
-/// assumption and an objective can address a fact with arguments too. A page that serves one address twice is refused
-/// `DUPLICATE_CONFLICT`, not one value silently kept.
+/// assumption and an objective can address a fact with arguments too. A page that serves one address twice is two
+/// facts at one frontier (a predicate of cardinality many): both are kept, not one value silently kept.
 #[test]
 fn facts_that_differ_only_in_their_arguments_are_kept_apart_and_an_action_changes_only_the_one_it_names() {
     let axe = || vec![Value::from("axe")];
