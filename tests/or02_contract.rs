@@ -380,3 +380,104 @@ fn the_reevaluation_machinery_survives_a_checkpoint_and_restore() {
     Checkpoint::restore_checkpoint(&mut restored, &Checkpoint::export_checkpoint(&rt).unwrap()).unwrap();
     assert_eq!(step(&mut restored, "op:meter:2"), Some(Value::Int(4)), "the job budget left after the restore");
 }
+
+/// A navigator registered under `id` that signs its proposal (`decided_by`), so a result shows which provider made it.
+fn signed_navigator(id: &'static str) -> HostCallbackProvider {
+    HostCallbackProvider::new(id, &[DecisionStage::ActionSelection], move |ctx, _| {
+        let action = match ctx.payload.get("confirmed_outcome").and_then(Value::as_str) {
+            Some("blocked") => "take_detour",
+            Some(_) => "continue_route",
+            None => "approach_market",
+        };
+        Ok(DecisionResult::completed(
+            ctx,
+            &format!("res:{}", ctx.job_id),
+            ResultKind::ActionProposal,
+            Value::map([("action", action.into()), ("predicted_outcome", "reached_market".into()), ("decided_by", id.into())]),
+        ))
+    })
+    .unwrap()
+}
+
+/// OR-02.T3 with lease fencing (spec 6.2: "Revoke the old decision lease. Increment the decision epoch. ... Grant a new
+/// lease and resume scheduling"; "Reject a result with a revoked epoch"; spec 11.2: "Cancel obsolete jobs when the
+/// decision epoch changes"; D-17: "Result from an old decision epoch is rejected"; GEN-05). Provider A (`host:old`)
+/// holds the decision lease for `agent.1`'s `action_selection` at epoch 1 and decides through the contract, predicting
+/// `reached_market`. The lease is transferred to provider B (`host:new`) at epoch 2. Then a `blocked` outcome is
+/// confirmed for A's job:
+/// - the outcome is applied and confirmed, and the reevaluation it causes is B's: it runs on `host:new` at epoch 2,
+///   adapts to the outcome (`take_detour`), and nothing runs on A: no result signed by A, no journal entry of A's at
+///   epoch 2, and every result accepted after the transfer is B's;
+/// - A cannot decide for the subject under the new epoch either: a job begun for A at epoch 2 is refused
+///   `NOT_AUTHORISED`, as is one at the revoked epoch 1;
+/// - when the scope's lease is revoked with no holder (A's lease transferred to B, B's job cancelled and B's lease
+///   then transferred back to A), the fencing follows the lease: an outcome for B's old job is reevaluated by A,
+///   the current holder, at epoch 3.
+#[test]
+fn after_a_lease_transfer_an_unexpected_outcome_is_reevaluated_by_the_new_holder_and_never_by_the_revoked_one() {
+    let mut rt = DecisionRuntime::new(41);
+    rt.register_provider(Box::new(signed_navigator("host:old"))).unwrap();
+    rt.register_provider(Box::new(signed_navigator("host:new"))).unwrap();
+    assert_eq!(rt.grant_lease("agent.1", "action_selection", "host:old").unwrap().epoch, 1);
+    let trigger = Value::List(vec![Value::map([("unexpected_outcome", "reached_market".into())])]);
+    let begin_for = |rt: &mut DecisionRuntime, op: &str, job: &str, provider: &str, epoch: u64, extra: Vec<(&'static str, Value)>| {
+        let ctx = DecisionContext::new(job, "agent.1", DecisionStage::ActionSelection, 1, epoch);
+        let mut params = vec![("provider_id", Value::from(provider)), ("context", ctx.to_value())];
+        params.extend(extra);
+        rt.submit(&intent(op, messages::BEGIN, Value::map(params))).unwrap()
+    };
+    let outcome_to = |rt: &mut DecisionRuntime, op: &str, provider: &str, outcome_id: &str, job: &str| {
+        let params = Value::map([
+            ("provider_id", provider.into()),
+            ("outcome_id", outcome_id.into()),
+            ("job_id", job.into()),
+            ("subject_id", "agent.1".into()),
+            ("outcome", "blocked".into()),
+        ]);
+        rt.submit(&intent(op, messages::OUTCOME, params)).unwrap()
+    };
+    let signed = |r: &Value| r.get("proposal").and_then(|p| p.get("decided_by")).and_then(Value::as_str).map(str::to_string);
+    let epoch_of = |r: &Value| r.get("decision_epoch").and_then(Value::as_int);
+
+    let r = begin_for(&mut rt, "op:begin:a", "job:a", "host:old", 1, vec![("triggers", trigger.clone())]);
+    assert_eq!(r.status, Status::Accepted, "{r:?}");
+    let ran = advance(&mut rt, "op:adv:1", 1);
+    assert_eq!((signed(&ran[0]).as_deref(), action(&ran[0])), (Some("host:old"), Some("approach_market")));
+
+    assert_eq!(rt.transfer_lease("agent.1", "action_selection", "host:new").unwrap().epoch, 2);
+    let traces_before = rt.traces().len();
+
+    let applied = outcome_to(&mut rt, "op:out:1", "host:old", "out:1", "job:a");
+    assert_eq!((applied.status, oracle(&applied, "applied")), (Status::Completed, Some(&Value::Bool(true))), "{applied:?}");
+    assert_eq!(oracle(&rt.status("op:begin:a").unwrap(), "outcome_confirmed"), Some(&Value::Bool(true)));
+    assert_eq!(queue_depth(&rt), 1, "the unexpected outcome still causes a reevaluation");
+
+    let re = advance(&mut rt, "op:adv:2", 2);
+    assert_eq!(re.len(), 1, "{re:?}");
+    assert_eq!(signed(&re[0]).as_deref(), Some("host:new"), "the reevaluation is the new holder's, not the revoked provider's");
+    assert_eq!(epoch_of(&re[0]), Some(2));
+    assert_eq!(action(&re[0]), Some("take_detour"), "it adapts to the confirmed outcome");
+    let after: Vec<_> = rt.traces()[traces_before..].to_vec();
+    assert!(!after.is_empty());
+    assert!(after.iter().all(|t| t.provider_id == "host:new"), "nothing runs on the revoked provider after the transfer: {after:?}");
+
+    // The revoked provider cannot decide for the subject, at the new epoch or the old one.
+    for (op, job, epoch) in [("op:begin:x", "job:x", 2), ("op:begin:y", "job:y", 1)] {
+        let refused = begin_for(&mut rt, op, job, "host:old", epoch, vec![]);
+        assert_eq!((refused.status, refused.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "{refused:?}");
+    }
+    let refused = begin_for(&mut rt, "op:begin:z", "job:z", "host:old", 2, vec![("triggers", trigger.clone())]);
+    assert_eq!((refused.status, refused.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)), "a scheduled job too: {refused:?}");
+    assert_eq!(queue_depth(&rt), 0);
+
+    // B decides, then the lease goes back to A at epoch 3: an outcome of B's job is reevaluated by A.
+    begin_for(&mut rt, "op:begin:b", "job:b", "host:new", 2, vec![("triggers", trigger.clone())]);
+    let ran = advance(&mut rt, "op:adv:3", 3);
+    assert_eq!(signed(&ran[0]).as_deref(), Some("host:new"));
+    assert_eq!(rt.transfer_lease("agent.1", "action_selection", "host:old").unwrap().epoch, 3);
+    outcome_to(&mut rt, "op:out:2", "host:new", "out:2", "job:b");
+    let re = advance(&mut rt, "op:adv:4", 4);
+    assert_eq!(re.len(), 1, "{re:?}");
+    assert_eq!((signed(&re[0]).as_deref(), epoch_of(&re[0])), (Some("host:old"), Some(3)));
+    assert!(re.iter().all(|r| signed(r).as_deref() != Some("host:new")));
+}

@@ -298,6 +298,22 @@ impl DecisionRuntime {
         self.grant_lease(subject_id, scope, new_provider_id)
     }
 
+    /// The lease fencing a job is held to (spec 6.2: "Reject a result with a revoked epoch"; D-17): where a lease exists
+    /// for the job's subject and scope, it must be active, at the job's epoch, and held by the job's provider. A
+    /// provider whose lease was revoked or transferred cannot decide for the subject, at the old epoch or the new one.
+    pub fn validate_authority(&self, subject_id: &str, scope: &str, epoch: u64, provider_id: &str) -> Result<()> {
+        self.validate_epoch(subject_id, scope, epoch)?;
+        if let Some(l) = self.leases.get(&(subject_id.to_string(), scope.to_string())) {
+            if l.provider_id != provider_id {
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("{provider_id} does not hold the decision lease for ({subject_id}, {scope}); {} does at epoch {}", l.provider_id, l.epoch),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub fn validate_epoch(&self, subject_id: &str, scope: &str, epoch: u64) -> Result<()> {
         let key = (subject_id.to_string(), scope.to_string());
         if let Some(l) = self.leases.get(&key) {
@@ -325,8 +341,8 @@ impl DecisionRuntime {
                 format!("job {} already exists with different context hash", ctx.job_id),
             ));
         }
-        // Validate active lease epoch if a lease exists for this subject/stage scope.
-        self.validate_epoch(&ctx.subject_id, ctx.stage.as_str(), ctx.decision_epoch)?;
+        // Validate the active lease, its epoch and its holder, if a lease exists for this subject/stage scope.
+        self.validate_authority(&ctx.subject_id, ctx.stage.as_str(), ctx.decision_epoch, provider_id)?;
         // Reject contexts whose frontier revision is no longer live (spec 9).
         self.validate_context_frontier(&ctx)?;
         let reg = self
@@ -385,7 +401,7 @@ impl DecisionRuntime {
                 j.context_hash.clone(),
             )
         };
-        self.validate_epoch(&subject_id, &stage_str, epoch)?;
+        self.validate_authority(&subject_id, &stage_str, epoch, &provider_id)?;
         let ctx_clone = self.jobs.get(job_id).unwrap().context.clone();
         if let Err(e) = self.validate_context_frontier(&ctx_clone) {
             if let Some(j) = self.jobs.get_mut(job_id) {
@@ -494,6 +510,10 @@ impl DecisionRuntime {
         if res.decision_epoch != j.context.decision_epoch {
             return Err(NexusError::new(ErrorCode::NotAuthorised, "external result has revoked/mismatched epoch"));
         }
+        let (subject, scope, epoch, provider) =
+            (j.context.subject_id.clone(), j.context.stage.as_str().to_string(), j.context.decision_epoch, j.provider_id.clone());
+        self.validate_authority(&subject, &scope, epoch, &provider)?;
+        let j = self.jobs.get_mut(&res.job_id).unwrap();
         // Duplicate result deduplication (D-24): return Ok(false) without re-dispatching.
         if !self.accepted_result_ids.insert(res.result_id.clone()) {
             return Ok(false);
@@ -629,6 +649,29 @@ impl DecisionRuntime {
             .collect();
 
         for (prov_id, orig_ctx, priority, triggers) in matching_jobs {
+            // Who reevaluates (spec 6.2; D-17): where the subject's scope has a decision lease, its current holder at its
+            // current epoch, which after a transfer is not the provider that made the original decision; where the
+            // lease is revoked with no holder, nobody, and nothing is queued (spec 6.2: "Suspend new jobs in the
+            // affected scope"). With no lease, the original provider at the original epoch.
+            let (prov_id, epoch) = match self.leases.get(&(orig_ctx.subject_id.clone(), orig_ctx.stage.as_str().to_string())) {
+                Some(lease) if lease.active => (lease.provider_id.clone(), lease.epoch),
+                Some(_) => {
+                    self.traces.push(DecisionTrace {
+                        job_id: orig_ctx.job_id.clone(),
+                        subject_id: orig_ctx.subject_id.clone(),
+                        provider_id: prov_id.clone(),
+                        context_hash: orig_ctx.context_hash(),
+                        result_id: String::new(),
+                        status: JobStatus::Cancelled,
+                        reason_code: "REVOKED_EPOCH".into(),
+                    });
+                    continue;
+                }
+                None => (prov_id, orig_ctx.decision_epoch),
+            };
+            if !self.providers.contains_key(&prov_id) {
+                continue;
+            }
             // Cancel any obsolete queued jobs for the same (subject_id, stage).
             let mut kept = Vec::with_capacity(self.queue.len());
             for q in self.queue.drain(..) {
@@ -651,12 +694,7 @@ impl DecisionRuntime {
             let mut new_ctx = orig_ctx.clone();
             new_ctx.job_id = self.next_job_id(&orig_ctx.job_id, "reeval");
             new_ctx.logical_tick = self.current_tick;
-            // Use the active lease epoch if one exists for this subject/stage.
-            if let Some(lease) = self.leases.get(&(new_ctx.subject_id.clone(), new_ctx.stage.as_str().to_string())) {
-                if lease.active {
-                    new_ctx.decision_epoch = lease.epoch;
-                }
-            }
+            new_ctx.decision_epoch = epoch;
             // Refresh known live frontiers on the reevaluation context.
             for (scope, rev) in &mut new_ctx.frontier {
                 if let Some(live) = self.live_frontiers.get(scope) {
@@ -674,6 +712,7 @@ impl DecisionRuntime {
             };
             payload_map.insert("confirmed_outcome".into(), actual.clone());
             payload_map.insert("previous_job_id".into(), orig_ctx.job_id.as_str().into());
+            payload_map.insert("previous_provider_id".into(), provider_id.into());
             payload_map.insert("outcome_id".into(), outcome_id.into());
             new_ctx.payload = Value::Map(payload_map);
 
@@ -759,7 +798,7 @@ impl DecisionRuntime {
                 }
             }
         }
-        self.validate_epoch(&job.context.subject_id, job.context.stage.as_str(), job.context.decision_epoch)?;
+        self.validate_authority(&job.context.subject_id, job.context.stage.as_str(), job.context.decision_epoch, &job.provider_id)?;
         self.queue.push(job);
         Ok(())
     }
@@ -802,7 +841,7 @@ impl DecisionRuntime {
                 });
                 continue;
             }
-            if self.validate_epoch(&q.context.subject_id, q.context.stage.as_str(), q.context.decision_epoch).is_err() {
+            if self.validate_authority(&q.context.subject_id, q.context.stage.as_str(), q.context.decision_epoch, &q.provider_id).is_err() {
                 self.traces.push(DecisionTrace {
                     job_id: q.context.job_id.clone(),
                     subject_id: q.context.subject_id.clone(),
