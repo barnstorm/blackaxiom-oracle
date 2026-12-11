@@ -481,3 +481,56 @@ fn after_a_lease_transfer_an_unexpected_outcome_is_reevaluated_by_the_new_holder
     assert_eq!((signed(&re[0]).as_deref(), epoch_of(&re[0])), (Some("host:old"), Some(3)));
     assert!(re.iter().all(|r| signed(r).as_deref() != Some("host:new")));
 }
+
+/// The lease of a scope revoked with no holder (spec 6.2, step 1: "Suspend new jobs in the affected scope"): a
+/// checkpoint taken between the revocation and a new grant holds the lease inactive; restored, a confirmed unexpected
+/// outcome for the subject is applied and confirmed but queues no reevaluation, and the journal records the
+/// reevaluation as cancelled, `REVOKED_EPOCH`. A later grant at the next epoch resumes scheduling for the new holder.
+#[test]
+fn with_the_lease_revoked_and_no_holder_an_unexpected_outcome_queues_no_reevaluation() {
+    use nexus::contract::Checkpoint;
+    let fresh = || {
+        let mut rt = DecisionRuntime::new(43);
+        rt.register_provider(Box::new(signed_navigator("host:old"))).unwrap();
+        rt.register_provider(Box::new(signed_navigator("host:new"))).unwrap();
+        rt
+    };
+    let mut rt = fresh();
+    rt.grant_lease("agent.1", "action_selection", "host:old").unwrap();
+    let ctx = DecisionContext::new("job:a", "agent.1", DecisionStage::ActionSelection, 1, 1);
+    let trigger = Value::List(vec![Value::map([("unexpected_outcome", "reached_market".into())])]);
+    let params = Value::map([("provider_id", "host:old".into()), ("context", ctx.to_value()), ("triggers", trigger)]);
+    rt.submit(&intent("op:begin:a", messages::BEGIN, params)).unwrap();
+    assert_eq!(advance(&mut rt, "op:adv:1", 1).len(), 1);
+
+    // The checkpoint as it stands between "Revoke the old decision lease" and "Grant a new lease".
+    let cp = Checkpoint::export_checkpoint(&rt).unwrap();
+    let mut body = cp.get("body").unwrap().clone();
+    let Value::Map(m) = &mut body else { panic!() };
+    let Some(Value::List(leases)) = m.get_mut("leases") else { panic!() };
+    let Value::Map(lease) = &mut leases[0] else { panic!() };
+    lease.insert("active".into(), Value::Bool(false));
+    let revoked = Value::map([("checksum", nexus::json::hash(&body).as_str().into()), ("body", body)]);
+    let mut restored = fresh();
+    Checkpoint::restore_checkpoint(&mut restored, &revoked).unwrap();
+
+    let params = Value::map([
+        ("provider_id", "host:old".into()),
+        ("outcome_id", "out:1".into()),
+        ("job_id", "job:a".into()),
+        ("subject_id", "agent.1".into()),
+        ("outcome", "blocked".into()),
+    ]);
+    let applied = restored.submit(&intent("op:out:1", messages::OUTCOME, params)).unwrap();
+    assert_eq!(oracle(&applied, "applied"), Some(&Value::Bool(true)));
+    assert_eq!(oracle(&restored.status("op:begin:a").unwrap(), "outcome_confirmed"), Some(&Value::Bool(true)));
+    assert_eq!(queue_depth(&restored), 0, "nobody holds the scope, so no reevaluation is queued");
+    let last = restored.traces().last().unwrap();
+    assert_eq!((last.status, last.reason_code.as_str()), (oracle::protocol::JobStatus::Cancelled, "REVOKED_EPOCH"));
+    assert!(advance(&mut restored, "op:adv:2", 2).is_empty(), "nothing runs");
+
+    assert_eq!(restored.grant_lease("agent.1", "action_selection", "host:new").unwrap().epoch, 2);
+    let ctx = DecisionContext::new("job:b", "agent.1", DecisionStage::ActionSelection, 3, 2);
+    let r = restored.submit(&intent("op:begin:b", messages::BEGIN, Value::map([("provider_id", "host:new".into()), ("context", ctx.to_value())]))).unwrap();
+    assert_eq!(r.status, Status::Accepted, "{r:?}");
+}
