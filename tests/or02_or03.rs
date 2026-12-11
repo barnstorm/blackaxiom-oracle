@@ -1085,3 +1085,173 @@ fn the_mcts_provider_through_the_contract_returns_the_estimates_of_the_direct_ca
     let (bad, _) = run(&mut rt, "native:mcts_gamble", "job:bad", Value::map([("risk_policy", "best_case".into())]), 10);
     assert_eq!((bad.status, bad.code), (Status::Rejected, Some(ErrorCode::InvalidSchema)));
 }
+
+/// OR-02, the correction ("Define work limits, risk evaluation and the treatment of incomplete results"), for
+/// `MctsProvider`'s work limits and its continuation (spec 12: "A work slice shall include the remaining job budget and
+/// a per-call limit. The provider shall report cumulative consumption"; spec 16.1: "Every algorithm shall return a
+/// disposition that reflects the actual search result"; D-14: "Sliced search produces equivalent result to unsliced
+/// search with the same total work"; spec 19 and D-26: a checkpoint holds "continuation state" and restore retains
+/// "required jobs, budgets, provider state"; GEN-05). All through `submit`:
+/// - a job whose budget is 60 rollouts, advanced with slices 1 and 59 (and 7, 13, 40; 60; 100), reads `partial`
+///   (running) while rollouts remain and ends `completed`/`BEST_ESTIMATE` with the estimates, action and score of
+///   `mcts_estimates(model, seed, 60)` and `work_used` 60, never above it, and a further advance spends nothing;
+/// - a job whose budget is smaller than one rollout per action ends `budget_exhausted`/`BUDGET_EXHAUSTED_BEST_KNOWN`
+///   only once its budget, not a slice, is spent;
+/// - a job begun and advanced 25 rollouts, checkpointed through `nexus::contract::Checkpoint` (as text) and restored
+///   into a fresh runtime with the provider registered again, advances to its uninterrupted twin's result with the
+///   provider still `ready`; so does a job checkpointed before its first advance, and one checkpointed when done;
+/// - a checkpoint whose job the host's builder no longer models as it did (a different model for the same context) is
+///   refused `STALE_CURSOR` (STALE_CONTEXT), the runtime and the provider left as they were.
+#[test]
+fn the_mcts_provider_spends_the_job_budget_across_slices_and_its_jobs_survive_a_checkpoint() {
+    use nexus::contract::Checkpoint;
+    use nexus::{ErrorCode, Provider, Status};
+    use oracle::runtime::DecisionRuntime;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    // The host's builder reads its own state as well as the context: once `moved` is set, the table card it models is
+    // another, as when the world a host reads its model from no longer stands where the job's context says.
+    let moved = Arc::new(AtomicBool::new(false));
+    let world_moved = moved.clone();
+    let cards = move |ctx: &DecisionContext| -> nexus::Result<CardGameModel> {
+        let hand = |k: &str| ctx.payload.get(k).and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(Value::as_int).collect::<Vec<_>>();
+        let mut m = CardGameModel::new(7, hand("mine"), hand("theirs"), vec![]);
+        m.table_card = ctx.payload.get("table").and_then(Value::as_int).map(|t| if world_moved.load(Ordering::SeqCst) { t + 1 } else { t });
+        Ok(m)
+    };
+    let gamble = |ctx: &DecisionContext| -> nexus::Result<Gamble> {
+        let refuse: Vec<&str> = ctx.payload.get("refuse").and_then(Value::as_list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
+        Ok(Gamble::new(&refuse))
+    };
+    let card_provider = MctsProvider::new("native:mcts_cards", cards.clone(), |a: &i64| Value::Int(*a)).unwrap();
+    let gamble_provider = MctsProvider::new("native:mcts_gamble", gamble, |a: &String| Value::from(a.as_str())).unwrap();
+    assert!(card_provider.descriptor().resumable);
+    assert!(card_provider.descriptor().checkpoint_supported);
+    assert_eq!(card_provider.descriptor().state_schema.as_deref(), Some(MCTS_PROVIDER_STATE));
+    let fresh = || {
+        let mut rt = DecisionRuntime::new(9);
+        rt.register_provider(Box::new(card_provider.clone())).unwrap();
+        rt.register_provider(Box::new(gamble_provider.clone())).unwrap();
+        rt
+    };
+    let payload = Value::map([("mine", Value::List(vec![10.into(), 2.into()])), ("theirs", Value::List(vec![2.into(), 7.into()])), ("table", Value::Int(5))]);
+    let job_ctx = |job: &str, budget: u64, payload: Value| {
+        let mut ctx = DecisionContext::new(job, "agent:1", DecisionStage::ActionSelection, 1, 1);
+        ctx.random_seed = 99;
+        ctx.payload = payload;
+        ctx.budget = WorkBudget::single("rollout", budget);
+        ctx
+    };
+    let begin = |rt: &mut DecisionRuntime, provider: &str, ctx: &DecisionContext| {
+        let r = rt.submit(&mcts_intent(&format!("op:begin:{}", ctx.job_id), messages::BEGIN, Value::map([("provider_id", provider.into()), ("context", ctx.to_value())]))).unwrap();
+        assert_eq!(r.status, Status::Accepted, "{r:?}");
+    };
+    let mut op = 0;
+    let mut advance = |rt: &mut DecisionRuntime, job: &str, slice: i64| -> Value {
+        op += 1;
+        let adv = rt
+            .submit(&mcts_intent(&format!("op:adv:{job}:{op}"), messages::ADVANCE, Value::map([("job_id", job.into()), ("budget", Value::map([("rollout", Value::Int(slice))]))])))
+            .unwrap();
+        assert_eq!(adv.status, Status::Completed, "{adv:?}");
+        adv.details.get("oracle").and_then(|o| o.get("results")).and_then(Value::as_list).unwrap()[0].clone()
+    };
+    let field = |r: &Value, k: &str| r.get(k).cloned().unwrap_or(Value::Null);
+    let proposal = |r: &Value, k: &str| r.get("proposal").and_then(|p| p.get(k)).cloned().unwrap_or(Value::Null);
+    let rollouts = |r: &Value| r.get("work_used").and_then(|w| w.get("rollout")).and_then(Value::as_int).unwrap_or(0);
+
+    let model = cards(&job_ctx("job:direct", 60, payload.clone())).unwrap();
+    let direct = mcts_estimates(&model, 99, 60);
+    let direct_score = mcts_search(&model, 99, 60).score;
+    assert_eq!(direct.disposition, MctsDisposition::Evaluated);
+
+    // Slices of the job budget.
+    for (n, slices) in [vec![1, 59], vec![7, 13, 40], vec![60], vec![100]].into_iter().enumerate() {
+        let mut rt = fresh();
+        let job = format!("job:cards:{n}");
+        begin(&mut rt, "native:mcts_cards", &job_ctx(&job, 60, payload.clone()));
+        let mut spent = 0;
+        let mut last = Value::Null;
+        for (i, slice) in slices.iter().enumerate() {
+            last = advance(&mut rt, &job, *slice);
+            spent = (spent + slice).min(60);
+            assert_eq!(rollouts(&last), spent, "slices {slices:?}: work used is cumulative and within the budget");
+            if i + 1 < slices.len() {
+                assert_eq!((field(&last, "status"), field(&last, "reason_code")), (Value::from("partial"), Value::from("SLICE_COMPLETE")), "slices {slices:?}");
+                assert_eq!(proposal(&last, "remaining_budget"), Value::Int(60 - spent));
+                let receipt = rt.status(&format!("op:begin:{job}")).unwrap();
+                assert_eq!((receipt.status, receipt.code), (Status::Running, None), "a job with rollouts left is running, not exhausted");
+            }
+        }
+        assert_eq!((field(&last, "status"), field(&last, "reason_code")), (Value::from("completed"), Value::from("BEST_ESTIMATE")), "slices {slices:?}: {last:?}");
+        assert_eq!(proposal(&last, "estimates"), card_provider.estimates_to_value(&direct), "slices {slices:?}: the estimates of mcts_estimates(model, seed, 60)");
+        assert_eq!(proposal(&last, "action"), Value::Int(direct.best().unwrap().action));
+        assert_eq!(last.get("score").and_then(|s| s.get("value")), Some(&Value::Int(direct_score)));
+        assert_eq!(rollouts(&last), 60);
+        let receipt = rt.status(&format!("op:begin:{job}")).unwrap();
+        assert_eq!((receipt.status, receipt.code), (Status::Completed, None));
+        let again = advance(&mut rt, &job, 10);
+        assert_eq!((rollouts(&again), field(&again, "reason_code")), (60, Value::from("BEST_ESTIMATE")), "nothing more is spent");
+    }
+
+    // A budget too small to evaluate every action is exhausted only when the budget, not a slice, runs out.
+    let mut rt = fresh();
+    begin(&mut rt, "native:mcts_gamble", &job_ctx("job:short", 1, Value::map([])));
+    let short = advance(&mut rt, "job:short", 50);
+    assert_eq!((field(&short, "status"), field(&short, "reason_code"), rollouts(&short)), (Value::from("budget_exhausted"), Value::from("BUDGET_EXHAUSTED_BEST_KNOWN"), 1));
+    assert_eq!(proposal(&short, "complete"), Value::Bool(false));
+    let receipt = rt.status("op:begin:job:short").unwrap();
+    assert_eq!((receipt.status, receipt.code), (Status::Failed, Some(ErrorCode::WorkLimitReached)));
+    begin(&mut rt, "native:mcts_gamble", &job_ctx("job:two", 2, Value::map([])));
+    let first = advance(&mut rt, "job:two", 1);
+    assert_eq!(field(&first, "status"), Value::from("partial"), "one rollout of two spent is not exhaustion");
+    let second = advance(&mut rt, "job:two", 1);
+    assert_eq!((field(&second, "status"), field(&second, "reason_code"), rollouts(&second)), (Value::from("completed"), Value::from("BEST_ESTIMATE"), 2));
+
+    // Across a checkpoint.
+    let through = |rt: &DecisionRuntime| -> DecisionRuntime {
+        let text = nexus::json::encode(&Checkpoint::export_checkpoint(rt).unwrap());
+        let mut restored = fresh();
+        Checkpoint::restore_checkpoint(&mut restored, &nexus::json::parse(&text).unwrap()).unwrap();
+        assert_eq!(Checkpoint::state_hash(&restored), Checkpoint::state_hash(rt));
+        restored
+    };
+    for first_slice in [0, 25] {
+        let mut rt = fresh();
+        let job = format!("job:cp:{first_slice}");
+        begin(&mut rt, "native:mcts_cards", &job_ctx(&job, 60, payload.clone()));
+        if first_slice > 0 {
+            assert_eq!(field(&advance(&mut rt, &job, first_slice), "status"), Value::from("partial"));
+        }
+        let mut twin = rt.clone();
+        let mut restored = through(&rt);
+        assert_eq!(restored.provider_lifecycle("native:mcts_cards"), Some(ProviderLifecycle::Ready));
+        let after = advance(&mut restored, &job, 60);
+        let expected = advance(&mut twin, &job, 60);
+        assert_eq!(after, expected, "restored after {first_slice}: the uninterrupted twin's result");
+        assert_eq!(proposal(&after, "estimates"), card_provider.estimates_to_value(&direct));
+        assert_eq!((field(&after, "reason_code"), rollouts(&after)), (Value::from("BEST_ESTIMATE"), 60));
+        assert_eq!(restored.provider_lifecycle("native:mcts_cards"), Some(ProviderLifecycle::Ready));
+        // Done, then checkpointed: the result is kept and nothing more is spent.
+        let mut again = through(&restored);
+        assert_eq!(advance(&mut again, &job, 60), after);
+    }
+
+    // The host's builder no longer gives the model the job was evaluating: the restore is refused, nothing changes.
+    let mut rt = fresh();
+    begin(&mut rt, "native:mcts_cards", &job_ctx("job:moved", 40, payload.clone()));
+    advance(&mut rt, "job:moved", 10);
+    let cp = Checkpoint::export_checkpoint(&rt).unwrap();
+    moved.store(true, Ordering::SeqCst);
+    let mut other = fresh();
+    begin(&mut other, "native:mcts_gamble", &job_ctx("job:mine", 2, Value::map([])));
+    let before = Checkpoint::state_hash(&other);
+    let err = Checkpoint::restore_checkpoint(&mut other, &cp).unwrap_err();
+    assert_eq!(err.code, ErrorCode::StaleCursor, "{err}");
+    assert_eq!(Checkpoint::state_hash(&other), before, "the runtime and its providers are as they were");
+    let mine = advance(&mut other, "job:mine", 2);
+    assert_eq!((field(&mine, "reason_code"), rollouts(&mine)), (Value::from("BEST_ESTIMATE"), 2), "its own job still runs");
+    moved.store(false, Ordering::SeqCst);
+    let mut back = fresh();
+    Checkpoint::restore_checkpoint(&mut back, &cp).unwrap();
+    assert_eq!(field(&advance(&mut back, "job:moved", 30), "reason_code"), Value::from("BEST_ESTIMATE"), "the same checkpoint restores where the model is the same");
+}

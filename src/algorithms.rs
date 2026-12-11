@@ -1343,55 +1343,150 @@ impl<A: Clone> MctsEstimates<A> {
 /// rollout runs on a fork. The disposition says whether every action was evaluated, the rollouts ran out first, or
 /// no action can be evaluated.
 pub fn mcts_estimates<M: HypotheticalModel>(model: &M, seed: u64, rollouts: u64) -> MctsEstimates<M::Action> {
-    let root_player = model.current_player();
-    let actions = model.enumerate_actions(64);
-    let mut candidates: Vec<CandidateEstimate<M::Action>> = actions
-        .iter()
-        .map(|a| CandidateEstimate { action: a.clone(), visits: 0, total: 0, mean: None, outcomes: BTreeMap::new(), refused: false })
-        .collect();
-    if actions.is_empty() {
-        return MctsEstimates { candidates, rollouts: 0, disposition: MctsDisposition::NoValidCandidate };
-    }
-    let mut rng = BranchRng::seeded(seed, "mcts_root");
+    let mut search = MctsSearch::new(model, seed);
+    search.step(model, rollouts);
+    search.estimates()
+}
 
-    for iter in 0..rollouts {
-        let idx = (iter as usize) % actions.len();
-        let mut sim = model.fork(&format!("mcts:{iter}"));
-        if sim.apply(&actions[idx]).is_err() {
-            candidates[idx].refused = true;
-            continue;
-        }
-        let mut steps = 0;
-        while !sim.is_terminal() && steps < 32 {
-            let acts = sim.enumerate_actions(32);
-            if acts.is_empty() {
-                break;
-            }
-            let pick = rng.below(acts.len() as u64) as usize;
-            if sim.apply(&acts[pick]).is_err() {
-                break;
-            }
-            steps += 1;
-        }
-        let value = sim.evaluate(root_player);
-        let c = &mut candidates[idx];
-        c.total += value;
-        c.visits += 1;
-        *c.outcomes.entry(value).or_insert(0) += 1;
+/// `mcts_estimates` as a resumable search (D-14: "Sliced search produces equivalent result to unsliced search with the
+/// same total work"): `step` runs more rollouts where the last one stopped, with the same selection order, the same
+/// forks and the same random stream, so rollouts spent in slices of any size give the estimates of one call with
+/// their total. The model is the caller's, passed to each step and never mutated; the search holds only its own
+/// continuation (the root actions, their statistics, its stream and the rollouts done), which `to_value` writes and
+/// `from_value` reads back against the same model.
+#[derive(Clone, Debug)]
+pub struct MctsSearch<A> {
+    root_player: usize,
+    candidates: Vec<CandidateEstimate<A>>,
+    rng: BranchRng,
+    /// The rollouts done so far.
+    pub rollouts: u64,
+}
+
+impl<A: Clone + Ord + std::fmt::Debug> MctsSearch<A> {
+    /// A search of `model`'s root actions under `seed`, no rollout done.
+    pub fn new<M: HypotheticalModel<Action = A>>(model: &M, seed: u64) -> Self {
+        let candidates = model
+            .enumerate_actions(64)
+            .into_iter()
+            .map(|a| CandidateEstimate { action: a, visits: 0, total: 0, mean: None, outcomes: BTreeMap::new(), refused: false })
+            .collect();
+        MctsSearch { root_player: model.current_player(), candidates, rng: BranchRng::seeded(seed, "mcts_root"), rollouts: 0 }
     }
-    for c in &mut candidates {
-        if c.visits > 0 {
-            c.mean = Some(c.total / c.visits as i64);
+
+    /// Runs `rollouts` more rollouts on forks of `model`, which must be the model the search was made from. With no
+    /// root action, nothing is spent.
+    pub fn step<M: HypotheticalModel<Action = A>>(&mut self, model: &M, rollouts: u64) {
+        if self.candidates.is_empty() {
+            return;
+        }
+        for _ in 0..rollouts {
+            let iter = self.rollouts;
+            self.rollouts += 1;
+            let idx = (iter as usize) % self.candidates.len();
+            let mut sim = model.fork(&format!("mcts:{iter}"));
+            if sim.apply(&self.candidates[idx].action).is_err() {
+                self.candidates[idx].refused = true;
+                continue;
+            }
+            let mut steps = 0;
+            while !sim.is_terminal() && steps < 32 {
+                let acts = sim.enumerate_actions(32);
+                if acts.is_empty() {
+                    break;
+                }
+                let pick = self.rng.below(acts.len() as u64) as usize;
+                if sim.apply(&acts[pick]).is_err() {
+                    break;
+                }
+                steps += 1;
+            }
+            let value = sim.evaluate(self.root_player);
+            let c = &mut self.candidates[idx];
+            c.total += value;
+            c.visits += 1;
+            *c.outcomes.entry(value).or_insert(0) += 1;
         }
     }
-    let disposition = if candidates.iter().all(|c| c.refused) {
-        MctsDisposition::NoValidCandidate
-    } else if candidates.iter().any(|c| !c.refused && c.visits == 0) {
-        MctsDisposition::BudgetExhausted
-    } else {
-        MctsDisposition::Evaluated
-    };
-    MctsEstimates { candidates, rollouts, disposition }
+
+    /// The estimates the rollouts done so far give, with their disposition.
+    pub fn estimates(&self) -> MctsEstimates<A> {
+        let mut candidates = self.candidates.clone();
+        for c in &mut candidates {
+            c.mean = if c.visits > 0 { Some(c.total / c.visits as i64) } else { None };
+        }
+        let disposition = if candidates.iter().all(|c| c.refused) {
+            MctsDisposition::NoValidCandidate
+        } else if candidates.iter().any(|c| !c.refused && c.visits == 0) {
+            MctsDisposition::BudgetExhausted
+        } else {
+            MctsDisposition::Evaluated
+        };
+        MctsEstimates { candidates, rollouts: self.rollouts, disposition }
+    }
+
+    /// The continuation as data: `{root_player, rollouts, rng: {state, draws}, candidates: [{action, visits, total,
+    /// refused, outcomes: [{value, count}]}]}`, each action written by `encode`.
+    pub fn to_value(&self, encode: impl Fn(&A) -> Value) -> Value {
+        Value::map([
+            ("root_player", Value::Int(self.root_player as i64)),
+            ("rollouts", Value::Int(self.rollouts as i64)),
+            ("rng", Value::map([("state", Value::Str(self.rng.state.to_string())), ("draws", Value::Int(self.rng.draws as i64))])),
+            (
+                "candidates",
+                Value::List(
+                    self.candidates
+                        .iter()
+                        .map(|c| {
+                            Value::map([
+                                ("action", encode(&c.action)),
+                                ("visits", Value::Int(c.visits as i64)),
+                                ("total", Value::Int(c.total)),
+                                ("refused", Value::Bool(c.refused)),
+                                (
+                                    "outcomes",
+                                    Value::List(c.outcomes.iter().map(|(v, n)| Value::map([("value", Value::Int(*v)), ("count", Value::Int(*n as i64))])).collect()),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    /// Reads `to_value`'s form back against `model`, the model the search was made from: its root actions, written by
+    /// `encode`, and its current player must be those the continuation names, or the continuation belongs to another
+    /// model and is refused with `StaleCursor` (STALE_CONTEXT). Anything malformed is refused with `InvalidSchema`.
+    pub fn from_value<M: HypotheticalModel<Action = A>>(v: &Value, model: &M, encode: impl Fn(&A) -> Value) -> Result<Self> {
+        let int = |m: &Value, k: &str| m.get(k).and_then(Value::as_int).filter(|n| *n >= 0).ok_or_else(|| bad(&format!("an MCTS continuation's {k} is a non-negative integer")));
+        let mut search = MctsSearch::new(model, 0);
+        let stored = v.get("candidates").and_then(Value::as_list).ok_or_else(|| bad("an MCTS continuation lists its candidates"))?;
+        let names: Vec<Value> = search.candidates.iter().map(|c| encode(&c.action)).collect();
+        let stored_names: Vec<Value> = stored.iter().map(|c| c.get("action").cloned().unwrap_or(Value::Null)).collect();
+        if names != stored_names || int(v, "root_player")? as usize != search.root_player {
+            return Err(NexusError::new(
+                ErrorCode::StaleCursor,
+                format!("STALE_CONTEXT: the model no longer offers the root actions the search was evaluating ({stored_names:?}, now {names:?})"),
+            ));
+        }
+        for (c, sv) in search.candidates.iter_mut().zip(stored) {
+            c.visits = int(sv, "visits")? as u64;
+            c.total = sv.get("total").and_then(Value::as_int).ok_or_else(|| bad("an MCTS candidate's total is an integer"))?;
+            c.refused = sv.get("refused").and_then(Value::as_bool).ok_or_else(|| bad("an MCTS candidate's refused is a Boolean"))?;
+            for o in sv.get("outcomes").and_then(Value::as_list).ok_or_else(|| bad("an MCTS candidate lists its outcomes"))? {
+                let value = o.get("value").and_then(Value::as_int).ok_or_else(|| bad("an MCTS outcome's value is an integer"))?;
+                c.outcomes.insert(value, int(o, "count")? as u64);
+            }
+        }
+        let rng = v.get("rng").ok_or_else(|| bad("an MCTS continuation has its stream"))?;
+        search.rng = BranchRng {
+            state: rng.get("state").and_then(Value::as_str).and_then(|s| s.parse().ok()).ok_or_else(|| bad("an MCTS stream's state is a decimal string"))?,
+            draws: int(rng, "draws")? as u64,
+        };
+        search.rollouts = int(v, "rollouts")? as u64;
+        Ok(search)
+    }
 }
 
 /// The best root action by `mcts_estimates` under the mean, with its mean as the score.
@@ -1414,6 +1509,8 @@ pub fn mcts_search_with<M: HypotheticalModel>(model: &M, seed: u64, rollouts: u6
     }
 }
 
+pub const MCTS_PROVIDER_STATE: &str = "oracle:mcts_state@1";
+
 type ModelBuilder<M> = std::sync::Arc<dyn Fn(&DecisionContext) -> Result<M> + Send + Sync>;
 type ActionEncoder<A> = std::sync::Arc<dyn Fn(&A) -> Value + Send + Sync>;
 
@@ -1422,20 +1519,56 @@ type ActionEncoder<A> = std::sync::Arc<dyn Fn(&A) -> Value + Send + Sync>;
 /// the provider adapter"). The host gives the provider two functions: one builds the job's model from its context (the
 /// host's own model, or a `ProviderModel` read from a world), and one writes a model action as data. At `begin` the
 /// model is built, so a context the host cannot model is refused there, and `payload.risk_policy` (`mean`, the default,
-/// or `worst_outcome`) is read. The first `advance` runs `mcts_estimates` with the context's `random_seed` and as many
-/// rollouts as the slice allows (work unit `rollout`, `WorkBudget::allowed_for`), and the job's result is:
-/// - every action evaluated: `completed`, an `action_proposal` `{action, risk_policy, disposition, estimates}`, reason
-///   `BEST_ESTIMATE`, the score the best action's value (scale `oracle:mcts_mean@1` or `oracle:mcts_worst_outcome@1`);
-/// - the rollouts ran out first: `budget_exhausted`, with the best-known proposal if an action was evaluated (reason
+/// or `worst_outcome`) is read. The work unit is `rollout`, and the job is resumable (spec 11.2, 12):
+/// - with a job budget of rollouts (`context.budget.rollout`), each `advance` runs as many more rollouts of one
+///   `MctsSearch`, seeded with the context's `random_seed`, as the slice allows (`WorkBudget::allowed_for`: the
+///   per-call limit held to the job budget left), so the job spends exactly its budget in slices of any size and ends
+///   with the estimates of `mcts_estimates(model, seed, budget)`; while rollouts remain it is `partial` (kind `wait`,
+///   reason `SLICE_COMPLETE`, naming its rollouts, the work unit, the budget left, the continuation and the disposition
+///   so far); `work_used` is cumulative;
+/// - with no job budget of rollouts, the first slice's allowance is the job's whole budget (an immediate job).
+/// When the budget is spent, or no root action can be evaluated, the job's result is:
+/// - every action evaluated: `completed`, an `action_proposal` `{action, risk_policy, disposition, complete,
+///   estimates}`, reason `BEST_ESTIMATE`, the score the best action's value (scale `oracle:mcts_mean@1` or
+///   `oracle:mcts_worst_outcome@1`);
+/// - the budget ran out first: `budget_exhausted`, with the best-known proposal if an action was evaluated (reason
 ///   `BUDGET_EXHAUSTED_BEST_KNOWN`, `complete` false) and `no_decision` if none was (`BUDGET_EXHAUSTED_NO_CANDIDATE`);
 /// - no action can be evaluated: `completed`, `no_decision`, reason `NO_VALID_CANDIDATE`.
-/// Each estimate is `{action, visits, total, mean, refused, outcomes: [{value, count}]}`. The evaluation is one-shot:
-/// a later `advance` returns the same result and spends nothing more.
+/// That result is final: a later `advance` returns it and spends nothing. Each estimate is `{action, visits, total,
+/// mean, refused, outcomes: [{value, count}]}`.
+///
+/// Jobs survive a checkpoint (spec 19: "job contexts or restorable references, ..., continuation state"; D-26):
+/// `export_state` writes, per job, its context (the restorable reference to its model), its policy, the model's
+/// `hash`, the search continuation (`MctsSearch::to_value`) and its final result if it has one, under the schema
+/// `MCTS_PROVIDER_STATE`; `restore_state` rebuilds each job's model from its context with the host's function and
+/// refuses, `StaleCursor` (STALE_CONTEXT), a job whose rebuilt model has another hash or other root actions.
 pub struct MctsProvider<M: HypotheticalModel> {
     desc: ProviderDescriptor,
     build: ModelBuilder<M>,
     encode: ActionEncoder<M::Action>,
-    jobs: BTreeMap<String, (DecisionContext, M, RiskPolicy, Option<DecisionResult>)>,
+    jobs: BTreeMap<String, MctsJob<M>>,
+}
+
+struct MctsJob<M: HypotheticalModel> {
+    ctx: DecisionContext,
+    model: M,
+    model_hash: String,
+    policy: RiskPolicy,
+    search: MctsSearch<M::Action>,
+    done: Option<DecisionResult>,
+}
+
+impl<M: HypotheticalModel> Clone for MctsJob<M> {
+    fn clone(&self) -> Self {
+        MctsJob {
+            ctx: self.ctx.clone(),
+            model: self.model.clone(),
+            model_hash: self.model_hash.clone(),
+            policy: self.policy,
+            search: self.search.clone(),
+            done: self.done.clone(),
+        }
+    }
 }
 
 impl<M: HypotheticalModel> Clone for MctsProvider<M> {
@@ -1452,6 +1585,9 @@ impl<M: HypotheticalModel> MctsProvider<M> {
     ) -> Result<Self> {
         let mut desc = ProviderDescriptor::new(id, "1.0.0", &[DecisionStage::Evaluation, DecisionStage::ActionSelection])?;
         desc.work_units = vec!["rollout".into()];
+        desc.resumable = true;
+        desc.determinism = crate::protocol::Determinism::SeededDeterministic;
+        desc.state_schema = Some(MCTS_PROVIDER_STATE.into());
         Ok(MctsProvider { desc, build: std::sync::Arc::new(build), encode: std::sync::Arc::new(encode), jobs: BTreeMap::new() })
     }
 
@@ -1491,29 +1627,79 @@ impl<M: HypotheticalModel + 'static> DecisionProvider for MctsProvider<M> {
             Some(other) => return Err(bad(&format!("risk_policy must be mean or worst_outcome, not {other:?}"))),
         };
         let model = (self.build)(ctx)?;
-        self.jobs.insert(ctx.job_id.clone(), (ctx.clone(), model, policy, None));
+        let search = MctsSearch::new(&model, ctx.random_seed);
+        let model_hash = model.hash();
+        self.jobs.insert(ctx.job_id.clone(), MctsJob { ctx: ctx.clone(), model, model_hash, policy, search, done: None });
         Ok(())
     }
 
     fn advance(&mut self, job_id: &str, slice: &WorkBudget) -> Result<DecisionResult> {
-        let (ctx, model, policy, done) = self
-            .jobs
-            .get(job_id)
-            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown job {job_id}")))?;
-        if let Some(r) = done {
+        let encode = self.encode.clone();
+        let job = self.jobs.get_mut(job_id).ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown job {job_id}")))?;
+        if let Some(r) = &job.done {
             return Ok(r.clone());
         }
-        let policy = *policy;
-        let est = mcts_estimates(model, ctx.random_seed, slice.allowed_for("rollout"));
+        let unit = "rollout";
+        let total = job.ctx.budget.limits.get(unit).copied();
+        // Spec 12: the slice's per-call limit, held to the job budget left (which the runtime puts in the slice, and
+        // the provider also reads from its own context and rollouts, so a direct caller is held to it too).
+        let job_left = match total {
+            Some(total) => {
+                let own = total.saturating_sub(job.search.rollouts);
+                Some(slice.remaining_for(unit).map_or(own, |left| left.min(own)))
+            }
+            None => None,
+        };
+        let allowed = job_left.map_or(slice.limit_for(unit), |left| slice.limit_for(unit).min(left));
+        job.search.step(&job.model, allowed);
+        let est = job.search.estimates();
+        let policy = job.policy;
+        let ctx = &job.ctx;
         let result_id = format!("res:mcts:{job_id}");
+        let work = BTreeMap::from([(unit.to_string(), est.rollouts)]);
+        // Rollouts remain in the job's budget and an action can still be evaluated: the job continues.
+        let left_after = job_left.map(|left| left.saturating_sub(allowed));
+        if left_after.is_some_and(|left| left > 0) && est.disposition != MctsDisposition::NoValidCandidate {
+            let mut r = DecisionResult::completed(ctx, &result_id, ResultKind::Wait, Value::Null);
+            r.status = JobStatus::Partial;
+            r.reason_code = "SLICE_COMPLETE".into();
+            r.work_used = work;
+            r.proposal = Value::map([
+                ("rollouts", Value::Int(est.rollouts as i64)),
+                ("work_unit", unit.into()),
+                ("remaining_budget", Value::Int(left_after.unwrap_or(0) as i64)),
+                ("continuation", crate::protocol::messages::ADVANCE.into()),
+                ("disposition", est.disposition.as_str().into()),
+                ("executable_prefix", Value::List(Vec::new())),
+            ]);
+            return Ok(r);
+        }
         let best = est.best_by(policy);
+        let estimates = Value::List(
+            est.candidates
+                .iter()
+                .map(|c| {
+                    Value::map([
+                        ("action", encode(&c.action)),
+                        ("visits", Value::Int(c.visits as i64)),
+                        ("total", Value::Int(c.total)),
+                        ("mean", c.mean.map_or(Value::Null, Value::Int)),
+                        ("refused", Value::Bool(c.refused)),
+                        (
+                            "outcomes",
+                            Value::List(c.outcomes.iter().map(|(v, n)| Value::map([("value", Value::Int(*v)), ("count", Value::Int(*n as i64))])).collect()),
+                        ),
+                    ])
+                })
+                .collect(),
+        );
         let proposal = |complete: bool, best: &CandidateEstimate<M::Action>| {
             Value::map([
-                ("action", (self.encode)(&best.action)),
+                ("action", encode(&best.action)),
                 ("risk_policy", policy.as_str().into()),
                 ("disposition", est.disposition.as_str().into()),
                 ("complete", Value::Bool(complete)),
-                ("estimates", self.estimates_to_value(&est)),
+                ("estimates", estimates.clone()),
             ])
         };
         let mut r = match (est.disposition, best) {
@@ -1538,13 +1724,75 @@ impl<M: HypotheticalModel + 'static> DecisionProvider for MctsProvider<M> {
         if let Some(b) = best {
             r.score = b.value(policy).map(|v| Score { scale: format!("oracle:mcts_{}@1", policy.as_str()), value: v });
         }
-        r.work_used = BTreeMap::from([("rollout".to_string(), est.rollouts)]);
-        self.jobs.get_mut(job_id).unwrap().3 = Some(r.clone());
+        r.work_used = work;
+        job.done = Some(r.clone());
         Ok(r)
     }
 
     fn cancel(&mut self, job_id: &str) -> Result<()> {
         self.jobs.remove(job_id);
+        Ok(())
+    }
+
+    /// `{schema: MCTS_PROVIDER_STATE, jobs: [{context, risk_policy, model_hash, search, result}]}`.
+    fn export_state(&self) -> Value {
+        let encode = self.encode.clone();
+        Value::map([
+            ("schema", MCTS_PROVIDER_STATE.into()),
+            (
+                "jobs",
+                Value::List(
+                    self.jobs
+                        .values()
+                        .map(|j| {
+                            Value::map([
+                                ("context", j.ctx.to_value()),
+                                ("risk_policy", j.policy.as_str().into()),
+                                ("model_hash", j.model_hash.as_str().into()),
+                                ("search", j.search.to_value(|a| encode(a))),
+                                ("result", j.done.as_ref().map_or(Value::Null, DecisionResult::to_value)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    /// Reads `export_state`'s form whole before replacing the jobs. Each job's model is rebuilt from its context by the
+    /// host's function; one whose hash or root actions differ from the checkpoint's is refused `StaleCursor`
+    /// (STALE_CONTEXT: the host no longer models the job as it did); another schema, or a malformed state, is refused
+    /// `InvalidSchema` (spec 19: "rejection of incompatible checkpoints"). `Null` restores no jobs.
+    fn restore_state(&mut self, state: &Value) -> Result<()> {
+        if *state == Value::Null {
+            self.jobs.clear();
+            return Ok(());
+        }
+        match state.get("schema").and_then(Value::as_str) {
+            Some(MCTS_PROVIDER_STATE) => {}
+            other => return Err(bad(&format!("MCTS provider state of schema {other:?} is not {MCTS_PROVIDER_STATE}"))),
+        }
+        let encode = self.encode.clone();
+        let mut jobs = BTreeMap::new();
+        for j in state.get("jobs").and_then(Value::as_list).ok_or_else(|| bad("MCTS provider state lists its jobs"))? {
+            let ctx = DecisionContext::from_value(j.get("context").ok_or_else(|| bad("an MCTS job has its context"))?)?;
+            let policy = RiskPolicy::parse(j.get("risk_policy").and_then(Value::as_str).ok_or_else(|| bad("an MCTS job has its risk policy"))?)?;
+            let model_hash = j.get("model_hash").and_then(Value::as_str).ok_or_else(|| bad("an MCTS job has its model's hash"))?.to_string();
+            let model = (self.build)(&ctx)?;
+            if model.hash() != model_hash {
+                return Err(NexusError::new(
+                    ErrorCode::StaleCursor,
+                    format!("STALE_CONTEXT: MCTS job {} was evaluating model {model_hash}; its context now builds {}", ctx.job_id, model.hash()),
+                ));
+            }
+            let search = MctsSearch::from_value(j.get("search").ok_or_else(|| bad("an MCTS job has its search"))?, &model, |a| encode(a))?;
+            let done = match j.get("result") {
+                None | Some(Value::Null) => None,
+                Some(r) => Some(DecisionResult::from_value(r)?),
+            };
+            jobs.insert(ctx.job_id.clone(), MctsJob { ctx, model, model_hash, policy, search, done });
+        }
+        self.jobs = jobs;
         Ok(())
     }
 
