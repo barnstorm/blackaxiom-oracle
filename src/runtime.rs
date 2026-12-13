@@ -216,8 +216,8 @@ pub struct DecisionRuntime {
     live_frontiers: BTreeMap<String, String>,
     /// Deduplication set of accepted result IDs (D-24).
     accepted_result_ids: BTreeSet<String>,
-    /// Deduplication set of applied outcome IDs (spec 18).
-    applied_outcomes: BTreeSet<String>,
+    /// Deduplication map of applied outcome IDs to canonical payload hash (spec 18, NEXUS §9; OR-R02.T2).
+    applied_outcomes: BTreeMap<String, String>,
     /// Confirmed outcomes delivered via `deliver_outcome`, distinct from proposals (spec 10, OR-02.T3).
     confirmed_outcomes: Vec<ConfirmedOutcome>,
     traces: Vec<DecisionTrace>,
@@ -239,7 +239,7 @@ impl DecisionRuntime {
             queue: Vec::new(),
             live_frontiers: BTreeMap::new(),
             accepted_result_ids: BTreeSet::new(),
-            applied_outcomes: BTreeSet::new(),
+            applied_outcomes: BTreeMap::new(),
             confirmed_outcomes: Vec::new(),
             traces: Vec::new(),
             active_tx: None,
@@ -894,17 +894,26 @@ impl DecisionRuntime {
         correlation_id: Option<String>,
         extra_causes: &[String],
     ) -> Result<bool> {
-        // Repeated outcome notification must not apply adaptation twice (spec 18). The id is recorded as applied only
-        // once the provider has taken the outcome, so a delivery that fails is retried, not dropped as a duplicate.
-        if self.applied_outcomes.contains(outcome_id) {
-            return Ok(false);
+        // Repeated outcome notification must not apply adaptation twice (spec 18, NEXUS §9): an identical payload
+        // for an already-applied outcome_id is an idempotent no-op (Ok(false)), while a conflicting payload is
+        // refused with DuplicateConflict without mutating state. The id is recorded only after the provider takes it,
+        // so a failed delivery can be retried cleanly.
+        let payload_hash = outcome_payload_hash(provider_id, outcome);
+        if let Some(prev_hash) = self.applied_outcomes.get(outcome_id) {
+            if prev_hash.is_empty() || prev_hash == &payload_hash {
+                return Ok(false);
+            }
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("outcome {outcome_id} already applied with a different payload"),
+            ));
         }
         let reg = self
             .providers
             .get_mut(provider_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))?;
         reg.provider.on_outcome(outcome_id, outcome)?;
-        self.applied_outcomes.insert(outcome_id.into());
+        self.applied_outcomes.insert(outcome_id.into(), payload_hash);
 
         // Record confirmed outcome separately from any proposed/predicted result (spec 10, OR-02.T3).
         let job_id_hint = outcome.get("job_id").and_then(Value::as_str).map(str::to_string);
@@ -1105,6 +1114,7 @@ impl DecisionRuntime {
             }
         }
         self.validate_authority(&job.context.subject_id, job.context.stage.as_str(), job.context.decision_epoch, &job.provider_id)?;
+        self.validate_context_frontier(&job.context)?;
         self.queue.push(job);
         Ok(())
     }
@@ -1371,7 +1381,7 @@ impl DecisionRuntime {
             ("leases", Value::List(leases_val)),
             ("jobs", Value::List(jobs_val)),
             ("accepted_result_ids", strs(&self.accepted_result_ids)),
-            ("applied_outcomes", strs(&self.applied_outcomes)),
+            ("applied_outcomes", Value::Map(self.applied_outcomes.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
             ("confirmed_outcomes", Value::List(self.confirmed_outcomes.iter().map(ConfirmedOutcome::to_value).collect())),
             ("queue", Value::List(self.queue.iter().map(ScheduledJob::to_value).collect())),
             ("live_frontiers", Value::Map(self.live_frontiers.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
@@ -1518,8 +1528,45 @@ impl DecisionRuntime {
         self.seed = seed;
         self.leases = leases;
         self.jobs = jobs;
+        let applied_outcomes = match body.get("applied_outcomes") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Map(m)) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in m {
+                    let h = v.as_str().ok_or_else(|| bad("applied_outcomes map values must be hash strings"))?;
+                    out.insert(k.clone(), h.to_string());
+                }
+                out
+            }
+            Some(Value::List(l)) => {
+                // Explicit migration from v1/v2 checkpoints where applied_outcomes was a list of IDs:
+                // backfill canonical hashes from confirmed_outcomes where available.
+                let mut out = BTreeMap::new();
+                for item in l {
+                    if let Some(id) = item.as_str() {
+                        let hash = confirmed_outcomes
+                            .iter()
+                            .find(|c| c.outcome_id == id)
+                            .map(|c| {
+                                let mut fields = vec![("outcome", c.outcome.clone())];
+                                if let Some(j) = &c.job_id {
+                                    fields.push(("job_id", j.as_str().into()));
+                                }
+                                if let Some(s) = &c.subject_id {
+                                    fields.push(("subject_id", s.as_str().into()));
+                                }
+                                outcome_payload_hash(&c.provider_id, &Value::map(fields))
+                            })
+                            .unwrap_or_default();
+                        out.insert(id.to_string(), hash);
+                    }
+                }
+                out
+            }
+            Some(_) => return Err(bad("applied_outcomes must be a map or legacy list")),
+        };
         self.accepted_result_ids = str_set("accepted_result_ids");
-        self.applied_outcomes = str_set("applied_outcomes");
+        self.applied_outcomes = applied_outcomes;
         self.confirmed_outcomes = confirmed_outcomes;
         self.queue = queue;
         self.live_frontiers = live_frontiers;
@@ -1583,6 +1630,29 @@ impl DecisionRuntime {
 
 /// The version of `DecisionRuntime::export_checkpoint`'s body (v1 and v2 restore via explicit migration).
 pub const CHECKPOINT_VERSION: i64 = 3;
+
+fn outcome_payload_hash(provider_id: &str, outcome: &Value) -> String {
+    json::hash(&Value::map([("provider_id", provider_id.into()), ("outcome", outcome.clone())]))
+}
+
+fn observer_is_privileged(observer: &nexus::Observer) -> bool {
+    observer.unrestricted || observer.may_read(nexus::provider::INSPECTION)
+}
+
+fn observer_may_see_subject(observer: &nexus::Observer, subject_id: &str) -> bool {
+    observer_is_privileged(observer) || observer.id == subject_id || observer.subjects.contains(subject_id)
+}
+
+fn observer_may_see_job(observer: &nexus::Observer, subject_id: &str, observer_scope: &str) -> bool {
+    if observer_is_privileged(observer) || observer_scope == nexus::provider::PUBLIC_POLICY {
+        return true;
+    }
+    if observer_scope.is_empty() || observer_scope == subject_id {
+        observer.id == subject_id || observer.subjects.contains(subject_id) || observer.may_read(nexus::provider::WITNESSED)
+    } else {
+        observer.may_read(observer_scope)
+    }
+}
 
 fn counts_to_value(counts: &BTreeMap<String, u64>) -> Value {
     Value::Map(counts.iter().map(|(k, v)| (k.clone(), Value::Int(*v as i64))).collect())
@@ -1752,24 +1822,182 @@ impl nexus::Provider for DecisionRuntime {
         })
     }
 
-    fn query_at(&self, frontier: Option<&nexus::Frontier>, _query: &Value, _observer: &nexus::Observer) -> Result<nexus::provider::ProjectionPage> {
-        let f = self.get_frontier("oracle")?;
+    fn query_at(&self, frontier: Option<&nexus::Frontier>, query: &Value, observer: &nexus::Observer) -> Result<nexus::provider::ProjectionPage> {
+        let f = self.get_frontier(nexus::journal::DECISION)?;
         if let Some(req_f) = frontier {
             if *req_f != f {
                 return Err(NexusError::new(ErrorCode::StaleCursor, "historical frontier unavailable"));
             }
         }
-        let insp = self.inspect();
-        Ok(nexus::provider::ProjectionPage {
-            frontier: f,
-            items: vec![Value::map([
+        let privileged = observer_is_privileged(observer);
+        let summary = || -> Result<Vec<Value>> {
+            if !privileged {
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("observer {} is not authorised for privileged runtime inspection", observer.id),
+                ));
+            }
+            let insp = self.inspect();
+            Ok(vec![Value::map([
                 ("providers", (insp.provider_count as i64).into()),
+                ("active_leases", (insp.active_leases as i64).into()),
                 ("pending_jobs", (insp.pending_jobs as i64).into()),
                 ("completed_jobs", (insp.completed_jobs as i64).into()),
                 ("queue_depth", (insp.queue_depth as i64).into()),
                 ("oldest_job_age", insp.oldest_job_age.into()),
-            ])],
-        })
+                ("failed_providers", Value::List(insp.failed_providers.iter().map(|s| s.as_str().into()).collect())),
+            ])])
+        };
+        let items = match query {
+            Value::Null => summary()?,
+            Value::Map(m) if m.is_empty() => summary()?,
+            Value::Map(m) => {
+                let kind = m
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| bad("query_at map must include a string \"kind\" field"))?;
+                let opt_str = |k: &str| -> Result<Option<&str>> {
+                    match m.get(k) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(Value::Str(s)) => Ok(Some(s.as_str())),
+                        Some(other) => Err(bad(&format!("query_at field {k:?} must be a string, not {other:?}"))),
+                    }
+                };
+                match kind {
+                    "summary" | "runtime" => summary()?,
+                    "describe" => {
+                        let pid = opt_str("provider_id")?;
+                        let mut out = Vec::new();
+                        if let Some(id) = pid {
+                            let reg = self
+                                .providers
+                                .get(id)
+                                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {id}")))?;
+                            let mut desc_map = reg.provider.descriptor().to_value().as_map().cloned().unwrap_or_default();
+                            if privileged {
+                                desc_map.insert("lifecycle".into(), reg.lifecycle.as_str().into());
+                            }
+                            out.push(Value::Map(desc_map));
+                        } else {
+                            for reg in self.providers.values() {
+                                let mut desc_map = reg.provider.descriptor().to_value().as_map().cloned().unwrap_or_default();
+                                if privileged {
+                                    desc_map.insert("lifecycle".into(), reg.lifecycle.as_str().into());
+                                }
+                                out.push(Value::Map(desc_map));
+                            }
+                        }
+                        out
+                    }
+                    "jobs" => {
+                        let subject_filter = opt_str("subject_id")?;
+                        let job_filter = opt_str("job_id")?;
+                        if let Some(sid) = subject_filter {
+                            if !observer_may_see_subject(observer, sid) {
+                                return Err(NexusError::new(
+                                    ErrorCode::NotAuthorised,
+                                    format!("observer {} is not authorised to inspect jobs for {sid}", observer.id),
+                                ));
+                            }
+                        }
+                        let mut out = Vec::new();
+                        for (jid, j) in &self.jobs {
+                            if subject_filter.map_or(false, |s| j.context.subject_id != s) {
+                                continue;
+                            }
+                            if job_filter.map_or(false, |id| jid != id) {
+                                continue;
+                            }
+                            let scope = effective_observer_scope(&j.context);
+                            if !observer_may_see_job(observer, &j.context.subject_id, &scope) {
+                                continue;
+                            }
+                            let mut fields = vec![
+                                ("job_id", Value::from(jid.as_str())),
+                                ("subject_id", j.context.subject_id.as_str().into()),
+                                ("provider_id", j.provider_id.as_str().into()),
+                                ("stage", j.context.stage.as_str().into()),
+                                ("status", j.status.as_str().into()),
+                                ("work_used", counts_to_value(&j.work_used)),
+                                ("outcome_confirmed", Value::Bool(self.is_outcome_confirmed(jid))),
+                            ];
+                            if let Some(rc) = j.reason_code.as_deref().or_else(|| j.result.as_ref().map(|r| r.reason_code.as_str())) {
+                                if !rc.is_empty() {
+                                    fields.push(("reason_code", rc.into()));
+                                }
+                            }
+                            out.push(Value::map(fields));
+                        }
+                        for q in &self.queue {
+                            if subject_filter.map_or(false, |s| q.context.subject_id != s) {
+                                continue;
+                            }
+                            if job_filter.map_or(false, |id| q.context.job_id != id) {
+                                continue;
+                            }
+                            let scope = effective_observer_scope(&q.context);
+                            if !observer_may_see_job(observer, &q.context.subject_id, &scope) {
+                                continue;
+                            }
+                            out.push(Value::map([
+                                ("job_id", Value::from(q.context.job_id.as_str())),
+                                ("subject_id", q.context.subject_id.as_str().into()),
+                                ("provider_id", q.provider_id.as_str().into()),
+                                ("stage", q.context.stage.as_str().into()),
+                                ("status", JobStatus::Queued.as_str().into()),
+                                ("due_tick", Value::Int(q.due_tick)),
+                                ("work_used", Value::map([])),
+                                ("outcome_confirmed", Value::Bool(false)),
+                            ]));
+                        }
+                        out
+                    }
+                    "leases" => {
+                        let subject_filter = opt_str("subject_id")?;
+                        if let Some(sid) = subject_filter {
+                            if !observer_may_see_subject(observer, sid) {
+                                return Err(NexusError::new(
+                                    ErrorCode::NotAuthorised,
+                                    format!("observer {} is not authorised to inspect leases for {sid}", observer.id),
+                                ));
+                            }
+                        }
+                        self.leases
+                            .values()
+                            .filter(|l| subject_filter.map_or(true, |s| l.subject_id == s))
+                            .filter(|l| observer_may_see_subject(observer, &l.subject_id))
+                            .map(|l| {
+                                Value::map([
+                                    ("subject_id", l.subject_id.as_str().into()),
+                                    ("scope", l.scope.as_str().into()),
+                                    ("provider_id", l.provider_id.as_str().into()),
+                                    ("epoch", Value::Int(l.epoch as i64)),
+                                    ("active", Value::Bool(l.active)),
+                                ])
+                            })
+                            .collect()
+                    }
+                    "frontiers" => {
+                        if !privileged {
+                            return Err(NexusError::new(
+                                ErrorCode::NotAuthorised,
+                                format!("observer {} is not authorised for frontier inspection", observer.id),
+                            ));
+                        }
+                        vec![Value::Map(self.live_frontiers.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())]
+                    }
+                    "query" => {
+                        return Err(NexusError::new(
+                            ErrorCode::Unsupported,
+                            "provider-to-consumer bound query tokens (decision.query) are not supported",
+                        ));
+                    }
+                    other => return Err(bad(&format!("unknown query_at kind {other:?}"))),
+                }
+            }
+            other => return Err(bad(&format!("query_at expects null or a query object, not {other:?}"))),
+        };
+        Ok(nexus::provider::ProjectionPage { frontier: f, items })
     }
 
     /// The decision journal (NEXUS §10): one event per completed decision job, read through the contract (NEXUS §8).
@@ -1853,6 +2081,24 @@ impl nexus::Provider for DecisionRuntime {
                         crate::protocol::PROTOCOL_SCHEMA_VERSION
                     ),
                 ));
+            }
+            let cur_rev = format!("r{}", self.traces.len());
+            for (scope_key, expected) in &intent.expected_revisions {
+                if scope_key == "oracle:runtime" || scope_key == "oracle" {
+                    if expected != &cur_rev {
+                        return Err(NexusError::new(
+                            ErrorCode::RevisionConflict,
+                            format!("expected oracle revision {expected}, runtime is at {cur_rev}"),
+                        ));
+                    }
+                } else if let Some(live) = self.live_frontiers.get(scope_key) {
+                    if expected != live {
+                        return Err(NexusError::new(
+                            ErrorCode::RevisionConflict,
+                            format!("expected frontier {scope_key}={expected}, live frontier is {live}"),
+                        ));
+                    }
+                }
             }
             let corr = intent.correlation_id()?.map(str::to_string);
             let causes = intent.causation_refs()?;
@@ -1974,6 +2220,22 @@ impl nexus::Provider for DecisionRuntime {
                 ErrorCode::InvalidTransition,
                 format!("operation {operation_id} is already {}", current.status.as_str()),
             ));
+        }
+        if reason == nexus::contract::WITHDRAW_REASON {
+            if let Some(job_id) = current.external_task_id.clone() {
+                if let Some(j) = self.jobs.remove(&job_id) {
+                    if let Some(reg) = self.providers.get_mut(&j.provider_id) {
+                        let _ = reg.provider.cancel(&job_id);
+                    }
+                } else if let Some(pos) = self.queue.iter().position(|q| q.context.job_id == job_id) {
+                    self.queue.remove(pos);
+                }
+            }
+            self.nexus_receipts.remove(operation_id);
+            let mut withdrawn = current;
+            withdrawn.status = nexus::Status::Cancelled;
+            withdrawn.message = nexus::contract::WITHDRAW_REASON.into();
+            return Ok(withdrawn);
         }
         let reason_code = if reason.is_empty() { "CANCELLED" } else { reason };
         let traces_before = self.traces.len();
