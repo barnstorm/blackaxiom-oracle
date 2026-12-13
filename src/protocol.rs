@@ -2,7 +2,7 @@
 //! job statuses, and external service messages (spec 5, 7, 9, 10, 11, 12, 18).
 
 use nexus::message::{req, req_int, req_str};
-use nexus::{json, ErrorCode, NexusError, ProtocolVersion, QualifiedId, Result, Tick, Value, PROTOCOL};
+use nexus::{json, Envelope, ErrorCode, NexusError, ProtocolVersion, QualifiedId, Result, Tick, Value, PROTOCOL};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Typed decision pipeline stage (spec 8).
@@ -620,12 +620,20 @@ impl DecisionResult {
     }
 }
 
+/// Supported schema version for ORACLE's NEXUS `Intent::schema_version` and `Envelope::schema_version` payloads
+/// (ORACLE §18, NEXUS §5; OR-R02.T4).
+pub const PROTOCOL_SCHEMA_VERSION: u32 = 1;
+
 /// ORACLE's own protocol message names, defined once (spec 18's message table; rule 2: an engine's own message
-/// names live in that engine). `BEGIN`, `ADVANCE` and `OUTCOME` are what `nexus::Provider::submit` on the runtime
-/// takes as an intent's `action_type`; the others name `DecisionMessage`s. The decision journal's event types are
-/// the job statuses of spec 10 under `decision.` (`journal_event_type`).
+/// names live in that engine). Over wire / external endpoints these travel in canonical `nexus::Envelope` with
+/// `schema.id = "oracle:<message>"` and `schema.version = PROTOCOL_SCHEMA_VERSION` (`envelope_schema`).
+/// The decision journal's event types are the job statuses of spec 10 under `decision.` (`journal_event_type`).
 pub mod messages {
-    use super::JobStatus;
+    use super::{bad, JobStatus};
+    use nexus::{ErrorCode, NexusError, Result};
+
+    /// Qualified `nexus::Envelope::schema_id` namespace prefix for ORACLE messages.
+    pub const ENVELOPE_NAMESPACE: &str = "oracle:";
 
     pub const DESCRIBE: &str = "decision.describe";
     pub const CONFIGURE: &str = "decision.configure";
@@ -639,6 +647,26 @@ pub mod messages {
     pub const OUTCOME: &str = "decision.outcome";
     pub const CHECKPOINT: &str = "decision.checkpoint";
 
+    /// The canonical `nexus::Envelope::schema_id` for an ORACLE message name (e.g. `"oracle:decision.begin"`).
+    pub fn envelope_schema(msg_type: &str) -> String {
+        format!("{ENVELOPE_NAMESPACE}{msg_type}")
+    }
+
+    /// Extracts the ORACLE message name from a canonical `nexus::Envelope::schema_id` (`"oracle:decision.<op>"`).
+    /// Refuses foreign namespaces with `Unsupported` and malformed schemas with `InvalidSchema`.
+    pub fn from_envelope_schema(schema_id: &str) -> Result<&str> {
+        let Some(rest) = schema_id.strip_prefix(ENVELOPE_NAMESPACE) else {
+            return Err(NexusError::new(
+                ErrorCode::Unsupported,
+                format!("envelope schema {schema_id:?} is not in the oracle namespace"),
+            ));
+        };
+        if !rest.starts_with("decision.") || rest.len() <= "decision.".len() {
+            return Err(bad(&format!("invalid oracle decision schema {schema_id:?}")));
+        }
+        Ok(rest)
+    }
+
     /// The decision journal's event type for a job that reached `status`: `decision.completed`, `decision.partial`,
     /// `decision.budget_exhausted`, `decision.cancelled`, `decision.expired`, `decision.failed` and so on, one per
     /// status value of spec 10.
@@ -647,50 +675,119 @@ pub mod messages {
     }
 }
 
-/// External decision service protocol message (spec 18).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DecisionMessage {
-    pub msg_type: String,
-    pub message_id: String,
-    pub session_id: String,
-    pub sender: String,
-    pub recipient: String,
-    pub job_id: Option<String>,
-    pub decision_epoch: u64,
-    pub sequence: u64,
-    pub payload: Value,
+/// Constructs a validated canonical `nexus::Envelope` carrying an ORACLE protocol message (ORACLE §18:
+/// "Use the shared Integration SDK envelope when available"; Rule 2: one envelope for one message).
+#[allow(clippy::too_many_arguments)]
+pub fn decision_envelope(
+    msg_type: &str,
+    message_id: &str,
+    session_id: &str,
+    source: &str,
+    destination: &str,
+    sequence: u64,
+    logical_tick: Tick,
+    correlation_id: &str,
+    causation_refs: Vec<String>,
+    payload: Value,
+) -> Result<Envelope> {
+    let env = Envelope {
+        protocol: PROTOCOL,
+        schema_id: messages::envelope_schema(msg_type),
+        schema_version: PROTOCOL_SCHEMA_VERSION,
+        message_id: message_id.into(),
+        session_id: session_id.into(),
+        source: source.into(),
+        destination: destination.into(),
+        sequence,
+        logical_tick,
+        correlation_id: correlation_id.into(),
+        causation_refs,
+        payload,
+    };
+    validate_decision_envelope(&env)?;
+    Ok(env)
 }
 
-impl DecisionMessage {
-    pub fn to_value(&self) -> Value {
-        let mut m = BTreeMap::new();
-        m.insert("type".to_string(), self.msg_type.as_str().into());
-        m.insert("message_id".into(), self.message_id.as_str().into());
-        m.insert("session_id".into(), self.session_id.as_str().into());
-        m.insert("sender".into(), self.sender.as_str().into());
-        m.insert("recipient".into(), self.recipient.as_str().into());
-        if let Some(j) = &self.job_id {
-            m.insert("job_id".into(), j.as_str().into());
+/// Validates a canonical `nexus::Envelope` carrying an ORACLE message: protocol negotiation (1.0),
+/// `oracle:decision.*` schema ID, `schema_version == PROTOCOL_SCHEMA_VERSION`, and non-empty routing/correlation
+/// identifiers (ORACLE §18, NEXUS §5; OR-R02.T4, ARC-02).
+pub fn validate_decision_envelope(env: &Envelope) -> Result<()> {
+    nexus::message::negotiate((PROTOCOL, PROTOCOL), (env.protocol, env.protocol))?;
+    QualifiedId::parse(&env.schema_id)?;
+    let _ = messages::from_envelope_schema(&env.schema_id)?;
+    if env.schema_version != PROTOCOL_SCHEMA_VERSION {
+        return Err(NexusError::new(
+            ErrorCode::IncompatibleVersion,
+            format!("unsupported oracle envelope schema version {} (supported: {})", env.schema_version, PROTOCOL_SCHEMA_VERSION),
+        ));
+    }
+    for (field, val) in [
+        ("message_id", env.message_id.as_str()),
+        ("session_id", env.session_id.as_str()),
+        ("source", env.source.as_str()),
+        ("destination", env.destination.as_str()),
+        ("correlation_id", env.correlation_id.as_str()),
+    ] {
+        if val.is_empty() {
+            return Err(bad(&format!("envelope field {field:?} must not be empty")));
         }
-        m.insert("decision_epoch".into(), (self.decision_epoch as i64).into());
-        m.insert("sequence".into(), (self.sequence as i64).into());
-        m.insert("payload".into(), self.payload.clone());
-        Value::Map(m)
     }
+    Ok(())
+}
 
-    pub fn from_value(v: &Value) -> Result<Self> {
-        Ok(DecisionMessage {
-            msg_type: req_str(v, "type")?,
-            message_id: req_str(v, "message_id")?,
-            session_id: req_str(v, "session_id")?,
-            sender: req_str(v, "sender")?,
-            recipient: req_str(v, "recipient")?,
-            job_id: v.get("job_id").and_then(Value::as_str).map(str::to_string),
-            decision_epoch: u64::try_from(req_int(v, "decision_epoch")?).map_err(|_| bad("bad epoch"))?,
-            sequence: u64::try_from(req_int(v, "sequence")?).map_err(|_| bad("bad sequence"))?,
-            payload: req(v, "payload")?.clone(),
-        })
+/// Decodes a canonical `nexus::Envelope` (`migrated == false`) or explicitly migrates a pre-canonical legacy v0
+/// `DecisionMessage` JSON object (`{"type": "decision.*", "message_id", "session_id", "sender", "recipient",
+/// "job_id"?, "decision_epoch", "sequence", "payload"}`) into a canonical `nexus::Envelope` (`migrated == true`).
+/// Unsupported protocol versions, schema versions, and versioned legacy objects fail with `IncompatibleVersion`;
+/// malformed values fail with `InvalidSchema` (ORACLE §18, DOC-02; OR-R02.T4).
+pub fn decode_decision_envelope(v: &Value) -> Result<(Envelope, bool)> {
+    let Some(m) = v.as_map() else {
+        return Err(bad("decision envelope must be a JSON object"));
+    };
+    if m.contains_key("protocol") || m.contains_key("schema") {
+        let env = Envelope::from_value(v)?;
+        validate_decision_envelope(&env)?;
+        return Ok((env, false));
     }
+    if m.contains_key("type") {
+        if m.contains_key("version") {
+            return Err(NexusError::new(
+                ErrorCode::IncompatibleVersion,
+                "legacy decision message carries an unsupported version field",
+            ));
+        }
+        let msg_type = req_str(v, "type")?;
+        if !msg_type.starts_with("decision.") || msg_type.len() <= "decision.".len() {
+            return Err(bad(&format!("legacy decision message type must be decision.*, not {msg_type:?}")));
+        }
+        let message_id = req_str(v, "message_id")?;
+        let session_id = req_str(v, "session_id")?;
+        let sender = req_str(v, "sender")?;
+        let recipient = req_str(v, "recipient")?;
+        let _epoch = u64::try_from(req_int(v, "decision_epoch")?).map_err(|_| bad("bad decision_epoch"))?;
+        let sequence = u64::try_from(req_int(v, "sequence")?).map_err(|_| bad("bad sequence"))?;
+        let payload = req(v, "payload")?.clone();
+        let job_id = match v.get("job_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+            Some(_) => return Err(bad("legacy job_id must be a non-empty string")),
+        };
+        let correlation_id = job_id.unwrap_or_else(|| message_id.clone());
+        let env = decision_envelope(
+            &msg_type,
+            &message_id,
+            &session_id,
+            &sender,
+            &recipient,
+            sequence,
+            0,
+            &correlation_id,
+            Vec::new(),
+            payload,
+        )?;
+        return Ok((env, true));
+    }
+    Err(bad("unrecognized decision envelope: expected canonical nexus::Envelope or legacy v0 decision message"))
 }
 
 pub(crate) fn bad(m: &str) -> NexusError {

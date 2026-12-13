@@ -1844,6 +1844,16 @@ impl nexus::Provider for DecisionRuntime {
         let mut r = nexus::Receipt::new(&intent.operation_id, nexus::Status::Rejected);
         let traces_before = self.traces.len();
         let outcome: Result<()> = (|| -> Result<()> {
+            if intent.schema_version != crate::protocol::PROTOCOL_SCHEMA_VERSION {
+                return Err(NexusError::new(
+                    ErrorCode::IncompatibleVersion,
+                    format!(
+                        "unsupported intent schema_version {} (supported: {})",
+                        intent.schema_version,
+                        crate::protocol::PROTOCOL_SCHEMA_VERSION
+                    ),
+                ));
+            }
             let corr = intent.correlation_id()?.map(str::to_string);
             let causes = intent.causation_refs()?;
             let params = intent.domain_parameters();

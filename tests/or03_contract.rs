@@ -617,20 +617,26 @@ fn every_bundled_provider_keeps_its_jobs_across_a_checkpoint() {
     let ext_state = state.get("body").and_then(|b| b.get("provider_states")).and_then(|p| p.get("remote:advisor")).cloned().unwrap();
     let mut endpoint = external.clone();
     endpoint.restore_state(&ext_state).unwrap();
-    assert_eq!(endpoint.poll_outbox().map(|m| (m.msg_type, m.job_id)), Some((messages::BEGIN.to_string(), Some("job:ext".to_string()))), "the begin for job:ext is still to be sent");
+    assert_eq!(
+        endpoint.poll_outbox().map(|e| (e.schema_id, e.correlation_id)),
+        Some((messages::envelope_schema(messages::BEGIN), "job:ext".to_string())),
+        "the begin for job:ext is still to be sent as a canonical nexus::Envelope"
+    );
     let answer = DecisionResult::completed(&external_ctx, "res:ext", ResultKind::ActionProposal, Value::map([("action", "flee".into())]));
-    let msg = DecisionMessage {
-        msg_type: messages::RESULT.into(),
-        message_id: "ext:result:1".into(),
-        session_id: "session:1".into(),
-        sender: "remote:advisor".into(),
-        recipient: "oracle:runtime".into(),
-        job_id: Some("job:ext".into()),
-        decision_epoch: 1,
-        sequence: 1,
-        payload: answer.to_value(),
-    };
-    endpoint.deliver_message(&msg).unwrap();
+    let env = decision_envelope(
+        messages::RESULT,
+        "ext:result:1",
+        "session:1",
+        "remote:advisor",
+        "oracle:runtime",
+        1,
+        1,
+        "job:ext",
+        vec![],
+        answer.to_value(),
+    )
+    .unwrap();
+    endpoint.deliver_envelope(&env).unwrap();
     assert_eq!(endpoint.advance("job:ext", &slice).unwrap().proposal.get("action"), Some(&Value::from("flee")));
 }
 

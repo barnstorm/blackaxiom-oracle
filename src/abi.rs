@@ -1,7 +1,7 @@
 //! Native C ABI implementing `include/decision_sdk.h` (spec 17, D-04, D-32).
 //! Panics never cross the ABI boundary; buffers are owned by the library and freed with `dec_buffer_free`.
 
-use crate::protocol::{DecisionContext, DecisionMessage, DecisionResult, DecisionStage, JobStatus, ProviderDescriptor, WorkBudget};
+use crate::protocol::{decode_decision_envelope, messages, DecisionContext, DecisionResult, DecisionStage, JobStatus, ProviderDescriptor, WorkBudget};
 use crate::provider::{DecisionProvider, ExternalEndpointProvider};
 use crate::runtime::DecisionRuntime;
 use nexus::{json, ErrorCode, NexusError, Result, Value};
@@ -374,10 +374,11 @@ pub unsafe extern "C" fn dec_receive(r: *mut DecRuntime, message: DecView) -> De
         Err(c) => return c,
     };
     match catch_unwind(AssertUnwindSafe(|| -> Result<()> {
-        let msg = DecisionMessage::from_value(&json::parse_bytes(bytes)?)?;
-        if msg.msg_type == crate::protocol::messages::RESULT {
-            let res = DecisionResult::from_value(&msg.payload)?;
-            (*r).inner.accept_external_result(res)?;
+        let (env, _) = decode_decision_envelope(&json::parse_bytes(bytes)?)?;
+        let msg_type = messages::from_envelope_schema(&env.schema_id)?;
+        if msg_type == messages::RESULT {
+            let res = DecisionResult::from_value(&env.payload)?;
+            (*r).inner.accept_external_result_traced(res, Some(env.correlation_id), &env.causation_refs)?;
         }
         Ok(())
     })) {
