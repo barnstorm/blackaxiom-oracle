@@ -70,7 +70,13 @@ dec_status dec_result(dec_runtime *r, dec_job *job, dec_buffer *out);
 dec_status dec_cancel(dec_runtime *r, dec_job *job);
 dec_status dec_checkpoint(dec_runtime *r, dec_buffer *out);
 dec_status dec_restore(dec_runtime *r, dec_view checkpoint);
+/* Releases a job handle returned by dec_begin. Private provider job handles are
+ * released exactly once via api.release_job on cancel, terminal release, or destroy. */
 void       dec_release_job(dec_runtime *r, dec_job *job);
+/* Releases a provider handle returned by dec_register_callbacks or dec_register_endpoint.
+ * On failed dec_register_callbacks, ownership stays with the caller (release_provider is not called). */
+void       dec_release_provider(dec_runtime *r, dec_provider *provider);
+/* Destroys the runtime, releasing remaining private job handles before calling release_provider. */
 void       dec_destroy(dec_runtime *r);
 void       dec_buffer_free(dec_buffer buffer);
 

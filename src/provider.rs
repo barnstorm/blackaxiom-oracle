@@ -47,6 +47,9 @@ pub trait DecisionProvider {
         Vec::new()
     }
 
+    /// Releases any provider-private handle associated with a terminal job (spec 17 C ABI `release_job`).
+    fn release_job_handle(&mut self, _job_id: &str) {}
+
     /// Exports private provider state for checkpointing.
     fn export_state(&self) -> Value {
         Value::Null

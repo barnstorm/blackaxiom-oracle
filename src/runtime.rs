@@ -316,6 +316,36 @@ impl DecisionRuntime {
         out
     }
 
+    /// Forwards an inbound envelope value to the provider owning `job_id` (if it accepts inbound messages).
+    /// Returns `Ok(())` if the provider does not support `receive` (`Unsupported`), propagating real errors.
+    pub(crate) fn deliver_result_to_endpoint(&mut self, job_id: &str, env_value: &Value) -> Result<()> {
+        let Some(provider_id) = self.jobs.get(job_id).map(|j| j.provider_id.clone()) else {
+            return Ok(());
+        };
+        let Some(reg) = self.providers.get_mut(&provider_id) else {
+            return Ok(());
+        };
+        match reg.provider.receive(Some(job_id), env_value) {
+            Ok(()) => Ok(()),
+            Err(e) if e.code == ErrorCode::Unsupported => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Releases a provider's private job handle if `job_id` is already terminal (ORACLE §17 `dec_release_job`).
+    pub(crate) fn release_provider_job_if_terminal(&mut self, job_id: &str) {
+        let provider_id = self
+            .jobs
+            .get(job_id)
+            .filter(|j| j.status.is_terminal())
+            .map(|j| j.provider_id.clone());
+        if let Some(pid) = provider_id {
+            if let Some(reg) = self.providers.get_mut(&pid) {
+                reg.provider.release_job_handle(job_id);
+            }
+        }
+    }
+
     /// Revokes the active decision lease for `(subject_id, scope)` without granting a replacement, cancelling any
     /// non-terminal running or queued jobs in that scope with `REVOKED_EPOCH` (ORACLE §6.2; OR-R02.T3, OR-R02.T5).
     pub fn revoke_lease(&mut self, subject_id: &str, scope: &str) -> Result<DecisionLease> {

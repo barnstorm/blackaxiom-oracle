@@ -381,7 +381,7 @@ fn d04_d32_native_c_abi_callback_table_and_buffers() {
         dec_buffer_free(cp);
 
         dec_release_job(rt, job);
-        drop(Box::from_raw(prov));
+        dec_release_provider(rt, prov);
         dec_destroy(rt);
     }
 }
