@@ -2,6 +2,8 @@
 //! `nexus::Provider::submit`, advanced by `DecisionRuntime::advance_job` and read by `nexus::Provider::status`
 //! (spec 10, 11, 16.1; NEXUS 20).
 
+#![cfg(feature = "algorithms")]
+
 use nexus::{ErrorCode, NexusError, Provider, Status, Value};
 use oracle::algorithms::*;
 use oracle::protocol::*;

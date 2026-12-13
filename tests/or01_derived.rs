@@ -4,6 +4,7 @@
 //! between two values through the CSP (spec 16, spec 16.1). OR-03: a proposal's validity and the resource
 //! budget at the arbiter (spec 13, spec 10); the lane puts that test in this file.
 //!
+#![cfg(feature = "algorithms")]
 //! Under D9 the library has since gained typed predicates and arithmetic effects (lane ORACLE-1,
 //! `tests/or01_typed.rs`). The exact-equality mode these tests use is unchanged, and the CSP's silence on a
 //! constraint that names an unknown variable, which a test here used to record, is replaced there by a refusal.

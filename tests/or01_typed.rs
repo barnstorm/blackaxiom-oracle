@@ -3,6 +3,8 @@
 //! unknown values have defined behavior"). Exact equality and assignment stay as the compatible mode: a `GoapState`
 //! goal and `Condition::Is` / `Effect::Set` mean what the maps meant, and the last test here holds them to it.
 
+#![cfg(feature = "algorithms")]
+
 use nexus::{ErrorCode, Value};
 mod common;
 

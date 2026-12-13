@@ -2,6 +2,8 @@
 //! `DecisionRuntime::advance_job` (spec 9, 16.1): a deadline in the decision context rejects the low-cost
 //! alternative that misses it.
 
+#![cfg(feature = "algorithms")]
+
 use nexus::{Provider, Status, Value};
 use oracle::algorithms::*;
 use oracle::protocol::*;

@@ -4,6 +4,8 @@
 //! under uncertainty (spec 16.1 MCTS, spec 15, spec 15.1). OR-03: temporal and resource feasibility (spec 13,
 //! spec 16.1 dispositions).
 
+#![cfg(feature = "algorithms")]
+
 use nexus::{json, Value};
 use oracle::algorithms::*;
 use oracle::arbiter::{Arbiter, ArbitrationOutcome, ArbitrationPolicy, ProposalClaim};

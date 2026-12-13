@@ -4,6 +4,7 @@
 //! Depends only on `blackaxiom-nexus` — never links to EDICT, ANIMUS, OMEN, or any game engine (DEC-001).
 
 pub mod abi;
+#[cfg(feature = "algorithms")]
 pub mod algorithms;
 pub mod arbiter;
 pub mod model;

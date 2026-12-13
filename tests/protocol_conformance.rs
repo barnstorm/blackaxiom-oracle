@@ -896,3 +896,37 @@ fn or_r02_t1_conformance_matrix_matches_every_message_status_and_unsupported_ref
         assert!(matrix.contains(&ev_ty), "matrix missing journal event {ev_ty}");
     }
 }
+
+/// OR-R03.T1 / GEN-06 / DOC-01: Pins `README.md`'s capability-to-requirement/deferral table, deployment limitations,
+/// link to `schemas/protocol_conformance.md`, `--no-default-features` usage, and absence of stale completeness claims.
+#[test]
+fn or_r03_t1_readme_documents_capability_dispositions_deployment_limits_and_no_stale_claims() {
+    let readme = include_str!("../README.md");
+    let acceptance_hdr = include_str!("oracle_acceptance.rs");
+
+    assert!(readme.contains("schemas/protocol_conformance.md"), "README must link schemas/protocol_conformance.md");
+    assert!(readme.contains("--no-default-features"), "README must document building without optional algorithms");
+    assert!(readme.contains("Capability disposition and deployment limitations"), "README must carry the OR-R03 disposition table");
+    for required in [
+        "Transports and remote deployment",
+        "Dynamic shared-library plugin loading",
+        "Native C ABI",
+        "Language bindings beyond C",
+        "Separable protocol and algorithm packaging",
+        "D3 (a)",
+        "DEC-002",
+        "dec_release_provider",
+        "nexus::Envelope",
+    ] {
+        assert!(readme.contains(required), "README disposition table missing {required:?}");
+    }
+
+    // False/stale claims removed (GEN-06 / DOC-01).
+    assert!(!readme.contains("not re-checked here"), "README must not defer checking residual capabilities");
+    assert!(!readme.contains("the full `dec_*` C ABI"), "README must not claim overstated completeness");
+    assert!(!readme.contains("`DecisionMessage`"), "README must not document removed competing DecisionMessage struct as active");
+    assert!(
+        !acceptance_hdr.lines().next().unwrap_or("").contains("covering verification requirements D-01 through D-35"),
+        "tests/oracle_acceptance.rs header must not overstate coverage of D-01 through D-35"
+    );
+}

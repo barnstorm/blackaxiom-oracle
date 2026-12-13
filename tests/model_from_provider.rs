@@ -1,6 +1,8 @@
 //! Hypothetical model constructed from permitted facts through the NEXUS provider contract
 //! (OR-04.T1..T3; ORACLE 15, 15.1).
 
+#![cfg(feature = "algorithms")]
+
 mod common;
 
 use common::{fact, MockWorld};

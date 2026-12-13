@@ -1,4 +1,10 @@
-//! ORACLE acceptance test suite covering verification requirements D-01 through D-35.
+//! ORACLE acceptance test suite covering in-crate verification requirements D-01..D-03, D-06..D-10, D-13..D-28,
+//! D-32 (C slice), and D-33..D-35. C ABI lifecycle/C11 client tests live in `tests/c_abi.rs`; NEXUS provider
+//! conformance tests live in `tests/protocol_conformance.rs`; cross-engine tests (D-29..D-31) live in
+//! `blackaxiom-host` and `blackaxiom-settlement`; dynamic plugin loading (D-04), separate-process remote transport
+//! (D-05), bound query tokens (D-11), and bindings beyond C (D-32 non-C) are deferred/unsupported (see README.md).
+
+#![cfg(feature = "algorithms")]
 
 use nexus::{json, ErrorCode, NexusError, Value};
 use oracle::abi::*;

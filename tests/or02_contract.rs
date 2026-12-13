@@ -3,6 +3,8 @@
 //! read back through `status`, `query_at` and `read_events`. Setting up is a host's own: create the runtime and
 //! register its decision provider. Nothing else calls a `DecisionRuntime` method.
 
+#![cfg(feature = "algorithms")]
+
 use nexus::{ErrorCode, EventFilter, Observer, Provider, Receipt, Status, Value};
 use oracle::algorithms::{GoapAction, GoapProvider, GoapState};
 use oracle::protocol::{messages, DecisionContext, DecisionResult, DecisionStage, ResultKind};
