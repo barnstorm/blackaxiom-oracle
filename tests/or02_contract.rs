@@ -678,3 +678,109 @@ fn a_lease_transfer_in_one_scope_cancels_and_journals_that_scopes_jobs_and_leave
     assert!(ran_by.iter().all(|(p, s)| p == "native:goap" && *s != oracle::protocol::JobStatus::Cancelled), "{ran_by:?}");
     assert!(cancelled(&rt).iter().all(|(job, _)| job != &reeval));
 }
+
+/// NX-R01.T3: "Each committed event and result retains required causal and correlation references across parts."
+/// (NEXUS §5, §10, §20; ORACLE §18, §25).
+/// Through `nexus::Provider::submit`, `read_events`, `get_frontier`, and `Checkpoint`:
+/// - `decision.begin` tagged with `Intent::with_correlation` and `Intent::with_causation` retains both on its
+///   decision-journal event and sets the real logical tick on `get_frontier` and `read_events`;
+/// - an unexpected `decision.outcome` carrying its own correlation and causal references propagates them (along with
+///   the prior decision event reference) onto the reevaluation job's committed event;
+/// - `Checkpoint::export_checkpoint` / `restore_checkpoint` preserves `tick`, `correlation_id`, and `cause_event_ids`;
+/// - malformed `correlation_id` or `causation_refs` in an `Intent` are refused `InvalidSchema`.
+#[test]
+fn nx_r01_t3_decision_journal_retains_correlation_and_cause_event_ids() {
+    use nexus::contract::Checkpoint;
+    let mut rt = DecisionRuntime::new(73);
+    rt.register_provider(Box::new(navigator())).unwrap();
+
+    let trigger = Value::List(vec![Value::map([("unexpected_outcome", "reached_market".into())])]);
+    let ctx = DecisionContext::new("job:trace:1", "agent.1", DecisionStage::ActionSelection, 7, 1);
+    let begin_intent = intent(
+        "op:trace:begin",
+        messages::BEGIN,
+        Value::map([
+            ("provider_id", "host:nav".into()),
+            ("context", ctx.to_value()),
+            ("triggers", trigger),
+            ("due_tick", Value::Int(7)),
+        ]),
+    )
+    .with_correlation("corr:raid:1")
+    .with_causation(vec!["world:ev:10".into(), "world:ev:11".into()]);
+    let r = rt.submit(&begin_intent).unwrap();
+    assert_eq!(r.status, Status::Accepted, "{r:?}");
+
+    let adv = rt
+        .submit(&intent(
+            "op:trace:adv:1",
+            messages::ADVANCE,
+            Value::map([("tick", Value::Int(7)), ("max_jobs", Value::Int(4)), ("budget", budget())]),
+        ))
+        .unwrap();
+    assert_eq!(adv.status, Status::Completed, "{adv:?}");
+    assert!(!adv.event_refs.is_empty(), "advance receipt should cite committed decision event refs: {adv:?}");
+
+    let frontier = rt.get_frontier(nexus::journal::DECISION).unwrap();
+    assert_eq!(frontier.tick, 7, "frontier tick must reflect runtime logical tick, not 0");
+
+    let page = rt.read_events(nexus::journal::DECISION, 0, None, &EventFilter::any(), &Observer::unrestricted("host"), 100).unwrap();
+    assert_eq!(page.events.len(), 1);
+    let ev1 = &page.events[0];
+    assert_eq!(ev1.tick, 7);
+    assert_eq!(ev1.correlation_id.as_deref(), Some("corr:raid:1"));
+    assert_eq!(ev1.cause_event_ids, vec!["world:ev:10".to_string(), "world:ev:11".to_string()]);
+    assert_eq!(adv.event_refs, vec![ev1.event_id.clone()]);
+
+    // Unexpected outcome carries new correlation and causal ref into the queued reevaluation.
+    let out_intent = intent(
+        "op:trace:out:1",
+        messages::OUTCOME,
+        Value::map([
+            ("provider_id", "host:nav".into()),
+            ("outcome_id", "out:trace:1".into()),
+            ("job_id", "job:trace:1".into()),
+            ("subject_id", "agent.1".into()),
+            ("outcome", "blocked".into()),
+        ]),
+    )
+    .with_correlation("corr:raid:2")
+    .with_causation(vec!["world:ev:20".into()]);
+    let out_rec = rt.submit(&out_intent).unwrap();
+    assert_eq!(oracle(&out_rec, "applied"), Some(&Value::Bool(true)));
+
+    let _ = advance(&mut rt, "op:trace:adv:2", 8);
+    let page2 = rt.read_events(nexus::journal::DECISION, 1, None, &EventFilter::any(), &Observer::unrestricted("host"), 100).unwrap();
+    assert_eq!(page2.events.len(), 1);
+    let ev2 = &page2.events[0];
+    assert_eq!(ev2.tick, 8);
+    assert_eq!(ev2.correlation_id.as_deref(), Some("corr:raid:2"));
+    assert!(ev2.cause_event_ids.contains(&"world:ev:20".to_string()), "missing outcome cause: {:?}", ev2.cause_event_ids);
+    assert!(ev2.cause_event_ids.contains(&ev1.event_id), "missing prior decision cause: {:?}", ev2.cause_event_ids);
+
+    // Checkpoint/restore retains tick, correlation_id, and cause_event_ids identically.
+    let cp = Checkpoint::export_checkpoint(&rt).unwrap();
+    let mut restored = DecisionRuntime::new(0);
+    restored.register_provider(Box::new(navigator())).unwrap();
+    Checkpoint::restore_checkpoint(&mut restored, &cp).unwrap();
+    let rpage = restored.read_events(nexus::journal::DECISION, 0, None, &EventFilter::any(), &Observer::unrestricted("host"), 100).unwrap();
+    assert_eq!(rpage.events, vec![ev1.clone(), ev2.clone()]);
+    assert_eq!(restored.get_frontier(nexus::journal::DECISION).unwrap().tick, 8);
+
+    // Malformed correlation_id or causation_refs are refused with InvalidSchema.
+    let bad_corr = intent(
+        "op:bad:corr",
+        messages::BEGIN,
+        Value::map([("provider_id", "host:nav".into()), ("context", ctx.to_value()), ("correlation_id", Value::Int(42))]),
+    );
+    let r_bad_corr = rt.submit(&bad_corr).unwrap();
+    assert_eq!((r_bad_corr.status, r_bad_corr.code), (Status::Rejected, Some(ErrorCode::InvalidSchema)));
+
+    let bad_cause = intent(
+        "op:bad:cause",
+        messages::BEGIN,
+        Value::map([("provider_id", "host:nav".into()), ("context", ctx.to_value()), ("causation_refs", Value::Str("not-a-list".into()))]),
+    );
+    let r_bad_cause = rt.submit(&bad_cause).unwrap();
+    assert_eq!((r_bad_cause.status, r_bad_cause.code), (Status::Rejected, Some(ErrorCode::InvalidSchema)));
+}

@@ -633,3 +633,217 @@ fn every_bundled_provider_keeps_its_jobs_across_a_checkpoint() {
     endpoint.deliver_message(&msg).unwrap();
     assert_eq!(endpoint.advance("job:ext", &slice).unwrap().proposal.get("action"), Some(&Value::from("flee")));
 }
+
+/// OR-R01.T4: "Partial, final, cancelled and failed results are queryable with their reason and work used."
+/// (ORACLE §10, §11, §12, §25; NEXUS §8, §9, §20).
+/// Exercises partial, completed (final), budget-exhausted (cooperative and overrun), cancelled (partial-then-cancelled
+/// and queued-then-cancelled), and failed (provider error after partial work) jobs through `nexus::Provider::submit`,
+/// `status`, `cancel`, `read_events`, and `Checkpoint` round-trip/migration.
+#[test]
+fn or_r01_t4_partial_final_cancelled_and_failed_jobs_report_reason_and_work_used() {
+    use nexus::contract::Checkpoint;
+    use nexus::{EventFilter, Observer};
+    use std::collections::BTreeMap;
+    use std::sync::{Arc, Mutex};
+
+    let work_of = |r: &nexus::Receipt, unit: &str| -> Option<i64> {
+        r.details.get("oracle").and_then(|o| o.get("work_used")).and_then(|w| w.get(unit)).and_then(Value::as_int)
+    };
+    let ev_work = |e: &nexus::Event, unit: &str| -> Option<i64> {
+        e.payload.get("work_used").and_then(|w| w.get(unit)).and_then(Value::as_int)
+    };
+    let adv_intent = |op: &str, job: &str, unit: &'static str, limit: i64| nexus::Intent {
+        operation_id: op.into(),
+        issuer_id: "host:test".into(),
+        actor_ref: None,
+        action_type: messages::ADVANCE.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: None,
+        parameters: Value::map([("job_id", job.into()), ("budget", Value::map([(unit, Value::Int(limit))]))]),
+    };
+
+    let mut rt = DecisionRuntime::new(41);
+    rt.register_provider(Box::new(GoapProvider::new("native:goap", fire_actions()).unwrap())).unwrap();
+
+    // Provider that exceeds its job budget on first advance.
+    let greedy = HostCallbackProvider::new("host:greedy", &[DecisionStage::Planning], |ctx, _| {
+        let mut r = DecisionResult::completed(ctx, "res:greedy", ResultKind::PlanProposal, Value::Null);
+        r.work_used = BTreeMap::from([("node_expansion".into(), 5)]);
+        Ok(r)
+    })
+    .unwrap();
+    rt.register_provider(Box::new(greedy)).unwrap();
+
+    // Provider that returns a partial result (work 2) on call 1, then fails Internal on call 2.
+    let calls = Arc::new(Mutex::new(0u64));
+    let calls_c = calls.clone();
+    let flaky = HostCallbackProvider::new("host:flaky", &[DecisionStage::ActionSelection], move |ctx, _| {
+        let mut c = calls_c.lock().unwrap();
+        *c += 1;
+        if *c == 1 {
+            let mut r = DecisionResult::completed(ctx, "res:flaky:p1", ResultKind::Wait, Value::Null);
+            r.status = JobStatus::Partial;
+            r.reason_code = "SLICE_COMPLETE".into();
+            r.work_used = BTreeMap::from([("candidate_evaluation".into(), 2)]);
+            Ok(r)
+        } else {
+            Err(NexusError::new(ErrorCode::Internal, "solver crashed on slice 2"))
+        }
+    })
+    .unwrap();
+    rt.register_provider(Box::new(flaky)).unwrap();
+
+    // 1. Partial -> Completed (final)
+    submit(&mut rt, "op:final", "native:goap", &planning_job("job:final", warm(), 100));
+    rt.submit(&adv_intent("op:final:adv:1", "job:final", "node_expansion", 1)).unwrap();
+    let st_partial = rt.status("op:final").unwrap();
+    assert_eq!(st_partial.status, Status::Running);
+    assert_eq!(detail(&st_partial, "job_status").as_deref(), Some("partial"));
+    assert_eq!(detail(&st_partial, "reason_code").as_deref(), Some("SLICE_COMPLETE"));
+    assert_eq!(work_of(&st_partial, "node_expansion"), Some(1));
+
+    let mut step = 1;
+    while rt.status("op:final").unwrap().status != Status::Completed {
+        step += 1;
+        rt.submit(&adv_intent(&format!("op:final:adv:{step}"), "job:final", "node_expansion", 1)).unwrap();
+        assert!(step < 50);
+    }
+    let st_final = rt.status("op:final").unwrap();
+    assert_eq!(st_final.status, Status::Completed);
+    assert_eq!(detail(&st_final, "job_status").as_deref(), Some("completed"));
+    assert_eq!(detail(&st_final, "reason_code").as_deref(), Some("PLAN_FOUND"));
+    let final_work = work_of(&st_final, "node_expansion").expect("final status must report work_used");
+    assert!(final_work >= 2, "expected >= 2 expansions, got {final_work}");
+
+    // 2. Cooperative budget exhaustion + hard overrun budget exhaustion
+    submit(&mut rt, "op:exhaust", "native:goap", &planning_job("job:exhaust", warm(), 1));
+    rt.submit(&adv_intent("op:exhaust:adv", "job:exhaust", "node_expansion", 1)).unwrap();
+    let st_ex = rt.status("op:exhaust").unwrap();
+    assert_eq!((st_ex.status, st_ex.code), (Status::Failed, Some(ErrorCode::WorkLimitReached)));
+    assert_eq!(detail(&st_ex, "job_status").as_deref(), Some("budget_exhausted"));
+    assert_eq!(detail(&st_ex, "reason_code").as_deref(), Some("BUDGET_EXHAUSTED_NO_PROOF"));
+    assert_eq!(work_of(&st_ex, "node_expansion"), Some(1));
+
+    submit(&mut rt, "op:overrun", "host:greedy", &planning_job("job:overrun", warm(), 2));
+    let adv_over = rt.submit(&adv_intent("op:overrun:adv", "job:overrun", "node_expansion", 10)).unwrap();
+    assert_eq!((adv_over.status, adv_over.code), (Status::Rejected, Some(ErrorCode::WorkLimitReached)));
+    let st_over = rt.status("op:overrun").unwrap();
+    assert_eq!((st_over.status, st_over.code), (Status::Failed, Some(ErrorCode::WorkLimitReached)));
+    assert_eq!(detail(&st_over, "job_status").as_deref(), Some("budget_exhausted"));
+    assert_eq!(detail(&st_over, "reason_code").as_deref(), Some("WORK_LIMIT_EXCEEDED"));
+    assert_eq!(work_of(&st_over, "node_expansion"), Some(5));
+
+    // 3. Cancelled: partial-then-cancelled (must NOT keep stale SLICE_COMPLETE reason!) and queued-then-cancelled.
+    submit(&mut rt, "op:cancel_run", "native:goap", &planning_job("job:cancel_run", warm(), 100));
+    rt.submit(&adv_intent("op:cancel_run:adv", "job:cancel_run", "node_expansion", 1)).unwrap();
+    let c_run = rt.cancel("op:cancel_run", "OWNER_ABORTED").unwrap();
+    assert_eq!(c_run.status, Status::Cancelled);
+    let st_crun = rt.status("op:cancel_run").unwrap();
+    assert_eq!(st_crun.status, Status::Cancelled);
+    assert_eq!(detail(&st_crun, "job_status").as_deref(), Some("cancelled"));
+    assert_eq!(detail(&st_crun, "reason_code").as_deref(), Some("OWNER_ABORTED"));
+    assert_eq!(work_of(&st_crun, "node_expansion"), Some(1));
+
+    let q_ctx = DecisionContext::new("job:cancel_q", "agent:1", DecisionStage::Planning, 1, 1);
+    let q_intent = nexus::Intent {
+        operation_id: "op:cancel_q".into(),
+        issuer_id: "host:test".into(),
+        actor_ref: None,
+        action_type: messages::BEGIN.into(),
+        schema_version: 1,
+        effective_tick: None,
+        expected_revisions: Default::default(),
+        execution_epoch: None,
+        parameters: Value::map([("provider_id", "native:goap".into()), ("context", q_ctx.to_value()), ("due_tick", Value::Int(50))]),
+    };
+    assert_eq!(rt.submit(&q_intent).unwrap().status, Status::Accepted);
+    let c_q = rt.cancel("op:cancel_q", "QUEUE_ABORTED").unwrap();
+    assert_eq!(c_q.status, Status::Cancelled);
+    let st_cq = rt.status("op:cancel_q").unwrap();
+    assert_eq!(st_cq.status, Status::Cancelled);
+    assert_eq!(detail(&st_cq, "job_status").as_deref(), Some("cancelled"));
+    assert_eq!(detail(&st_cq, "reason_code").as_deref(), Some("QUEUE_ABORTED"));
+    assert_eq!(st_cq.details.get("oracle").and_then(|o| o.get("work_used")), Some(&Value::map([])));
+
+    // 4. Failed: provider error after partial progress (reason_code must be INTERNAL, not stale SLICE_COMPLETE).
+    let f_ctx = DecisionContext::new("job:flaky", "agent:1", DecisionStage::ActionSelection, 1, 1);
+    submit(&mut rt, "op:flaky", "host:flaky", &f_ctx);
+    rt.submit(&adv_intent("op:flaky:adv:1", "job:flaky", "candidate_evaluation", 2)).unwrap();
+    assert_eq!(work_of(&rt.status("op:flaky").unwrap(), "candidate_evaluation"), Some(2));
+    let adv_fail = rt.submit(&adv_intent("op:flaky:adv:2", "job:flaky", "candidate_evaluation", 2)).unwrap();
+    assert_eq!((adv_fail.status, adv_fail.code), (Status::Rejected, Some(ErrorCode::Internal)));
+    let st_fail = rt.status("op:flaky").unwrap();
+    assert_eq!((st_fail.status, st_fail.code), (Status::Failed, Some(ErrorCode::Internal)));
+    assert_eq!(detail(&st_fail, "job_status").as_deref(), Some("failed"));
+    assert_eq!(detail(&st_fail, "reason_code").as_deref(), Some("INTERNAL"));
+    assert_eq!(work_of(&st_fail, "candidate_evaluation"), Some(2));
+
+    // 5. Decision journal carries work_used and reason_code for all four dispositions.
+    let page = rt.read_events(nexus::journal::DECISION, 0, None, &EventFilter::any(), &Observer::unrestricted("host"), 100).unwrap();
+    let find_ev = |job: &str, etype: &str| {
+        page.events
+            .iter()
+            .find(|e| e.event_type == etype && e.payload.get("job_id").and_then(Value::as_str) == Some(job))
+            .unwrap_or_else(|| panic!("missing {etype} event for {job}: {:?}", page.events))
+    };
+    let ev_p = find_ev("job:final", "decision.partial");
+    assert_eq!(ev_p.payload.get("reason_code"), Some(&Value::from("SLICE_COMPLETE")));
+    assert_eq!(ev_work(ev_p, "node_expansion"), Some(1));
+
+    let ev_c = find_ev("job:final", "decision.completed");
+    assert_eq!(ev_c.payload.get("reason_code"), Some(&Value::from("PLAN_FOUND")));
+    assert_eq!(ev_work(ev_c, "node_expansion"), Some(final_work));
+
+    let ev_over = find_ev("job:overrun", "decision.budget_exhausted");
+    assert_eq!(ev_over.payload.get("reason_code"), Some(&Value::from("WORK_LIMIT_EXCEEDED")));
+    assert_eq!(ev_work(ev_over, "node_expansion"), Some(5));
+
+    let ev_crun = find_ev("job:cancel_run", "decision.cancelled");
+    assert_eq!(ev_crun.payload.get("reason_code"), Some(&Value::from("OWNER_ABORTED")));
+    assert_eq!(ev_work(ev_crun, "node_expansion"), Some(1));
+
+    let ev_cq = find_ev("job:cancel_q", "decision.cancelled");
+    assert_eq!(ev_cq.payload.get("reason_code"), Some(&Value::from("QUEUE_ABORTED")));
+    assert_eq!(ev_cq.payload.get("work_used"), Some(&Value::map([])));
+
+    let ev_f = find_ev("job:flaky", "decision.failed");
+    assert_eq!(ev_f.payload.get("reason_code"), Some(&Value::from("INTERNAL")));
+    assert_eq!(ev_work(ev_f, "candidate_evaluation"), Some(2));
+
+    // 6. Checkpoint round-trip preserves reason_code and work_used; unsupported versions rejected.
+    let cp = Checkpoint::export_checkpoint(&rt).unwrap();
+    let mut restored = DecisionRuntime::new(0);
+    restored.register_provider(Box::new(GoapProvider::new("native:goap", fire_actions()).unwrap())).unwrap();
+    Checkpoint::restore_checkpoint(&mut restored, &cp).unwrap();
+    assert_eq!(detail(&restored.status("op:cancel_run").unwrap(), "reason_code").as_deref(), Some("OWNER_ABORTED"));
+    assert_eq!(work_of(&restored.status("op:cancel_run").unwrap(), "node_expansion"), Some(1));
+    assert_eq!(detail(&restored.status("op:flaky").unwrap(), "reason_code").as_deref(), Some("INTERNAL"));
+    assert_eq!(work_of(&restored.status("op:flaky").unwrap(), "candidate_evaluation"), Some(2));
+    assert_eq!(detail(&restored.status("op:overrun").unwrap(), "reason_code").as_deref(), Some("WORK_LIMIT_EXCEEDED"));
+    assert_eq!(work_of(&restored.status("op:overrun").unwrap(), "node_expansion"), Some(5));
+
+    // Unsupported checkpoint version rejected with IncompatibleVersion and zero mutation.
+    let mut bad_body = cp.get("body").unwrap().as_map().unwrap().clone();
+    bad_body.insert("version".into(), Value::Int(99));
+    let bad_body_val = Value::Map(bad_body);
+    let bad_cp = Value::map([("body", bad_body_val.clone()), ("checksum", nexus::json::hash(&bad_body_val).into())]);
+    assert_eq!(Checkpoint::restore_checkpoint(&mut restored, &bad_cp).unwrap_err().code, ErrorCode::IncompatibleVersion);
+
+    // Explicit v1 and v2 checkpoint migration succeeds and restores cleanly.
+    for old_ver in [1i64, 2i64] {
+        let legacy_body = Value::map([
+            ("version", Value::Int(old_ver)),
+            ("seed", Value::Int(77)),
+            ("leases", Value::List(vec![])),
+            ("jobs", Value::List(vec![])),
+            ("accepted_result_ids", Value::List(vec![])),
+            ("applied_outcomes", Value::List(vec![])),
+        ]);
+        let legacy_cp = Value::map([("body", legacy_body.clone()), ("checksum", nexus::json::hash(&legacy_body).into())]);
+        let mut migrated = DecisionRuntime::new(0);
+        Checkpoint::restore_checkpoint(&mut migrated, &legacy_cp).unwrap();
+        assert_eq!(migrated.seed, 77);
+    }
+}

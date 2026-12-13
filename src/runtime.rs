@@ -30,6 +30,32 @@ pub struct DecisionTrace {
     pub result_id: String,
     pub status: JobStatus,
     pub reason_code: String,
+    /// Cumulative work consumed by the job at this trace, per work unit (ORACLE §10, §12, §25; OR-R01.T4).
+    pub work_used: BTreeMap<String, u64>,
+    /// Logical tick at which this trace was recorded (NEXUS §10; NX-R01.T3).
+    pub tick: Tick,
+    /// Observer scope governing visibility of this decision event (ORACLE §9, NEXUS §8).
+    pub observer_scope: String,
+    /// Correlation identifier linking this decision trace across parts (NEXUS §5, §20; NX-R01.T3).
+    pub correlation_id: Option<String>,
+    /// Causal event references that triggered or preceded this decision trace (NEXUS §10; NX-R01.T3).
+    pub cause_event_ids: Vec<String>,
+}
+
+fn merge_causes(target: &mut Vec<String>, extra: &[String]) {
+    for c in extra {
+        if !c.is_empty() && !target.iter().any(|existing| existing == c) {
+            target.push(c.clone());
+        }
+    }
+}
+
+fn effective_observer_scope(ctx: &DecisionContext) -> String {
+    if ctx.observer_scope.is_empty() {
+        ctx.subject_id.clone()
+    } else {
+        ctx.observer_scope.clone()
+    }
 }
 
 struct RegisteredProvider {
@@ -85,7 +111,7 @@ impl JobTrigger {
     }
 }
 
-/// A queued decision job with its priority, schedule ticks, and triggers (spec 11.2, 12).
+/// A queued decision job with its priority, schedule ticks, triggers, and causal trace metadata (spec 11.2, 12).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScheduledJob {
     pub provider_id: String,
@@ -94,6 +120,8 @@ pub struct ScheduledJob {
     pub due_tick: Tick,
     pub enqueued_tick: Tick,
     pub triggers: Vec<JobTrigger>,
+    pub correlation_id: Option<String>,
+    pub cause_event_ids: Vec<String>,
 }
 
 impl ScheduledJob {
@@ -105,6 +133,8 @@ impl ScheduledJob {
             due_tick,
             enqueued_tick,
             triggers: Vec::new(),
+            correlation_id: None,
+            cause_event_ids: Vec::new(),
         }
     }
 
@@ -115,6 +145,16 @@ impl ScheduledJob {
 
     pub fn with_triggers(mut self, triggers: Vec<JobTrigger>) -> Self {
         self.triggers.extend(triggers);
+        self
+    }
+
+    pub fn with_correlation(mut self, correlation_id: impl Into<String>) -> Self {
+        self.correlation_id = Some(correlation_id.into());
+        self
+    }
+
+    pub fn with_causation(mut self, cause_event_ids: Vec<String>) -> Self {
+        self.cause_event_ids = cause_event_ids;
         self
     }
 }
@@ -143,6 +183,13 @@ struct JobRecord {
     triggers: Vec<JobTrigger>,
     /// The code of the error that failed the job, kept for its receipt (NEXUS 20: stable codes).
     failure: Option<ErrorCode>,
+    /// Authoritative reason code for the job's current disposition (overrides any prior partial result on
+    /// cancellation, failure, or budget overrun; ORACLE §10, §25; OR-R01.T4).
+    reason_code: Option<String>,
+    /// Correlation identifier from the initiating/driving contract operation (NEXUS §5, §20; NX-R01.T3).
+    correlation_id: Option<String>,
+    /// Causal event references carried onto traces emitted by this job (NEXUS §10; NX-R01.T3).
+    cause_event_ids: Vec<String>,
 }
 
 /// Read-only runtime snapshot for diagnostics and inspection (spec 25, 12, D-34).
@@ -278,18 +325,7 @@ impl DecisionRuntime {
             .map(|(id, _)| id.clone())
             .collect();
         for jid in to_cancel {
-            let _ = self.cancel_job(&jid);
-            if let Some(j) = self.jobs.get(&jid) {
-                self.traces.push(DecisionTrace {
-                    job_id: jid.clone(),
-                    subject_id: j.context.subject_id.clone(),
-                    provider_id: j.provider_id.clone(),
-                    context_hash: j.context_hash.clone(),
-                    result_id: String::new(),
-                    status: JobStatus::Cancelled,
-                    reason_code: "REVOKED_EPOCH".into(),
-                });
-            }
+            let _ = self.cancel_job_with_reason(&jid, "REVOKED_EPOCH");
         }
         // Cancel any obsolete queued jobs for this subject/scope (spec 11.2).
         let mut kept = Vec::with_capacity(self.queue.len());
@@ -303,6 +339,11 @@ impl DecisionRuntime {
                     result_id: String::new(),
                     status: JobStatus::Cancelled,
                     reason_code: "REVOKED_EPOCH".into(),
+                    work_used: BTreeMap::new(),
+                    tick: self.current_tick,
+                    observer_scope: effective_observer_scope(&q.context),
+                    correlation_id: q.correlation_id,
+                    cause_event_ids: q.cause_event_ids,
                 });
             } else {
                 kept.push(q);
@@ -343,7 +384,26 @@ impl DecisionRuntime {
 
     // ---------------------------------------------------------------- jobs & execution (D-11..D-15, D-17, D-24, D-33)
 
+    fn latest_event_id_for_job(&self, job_id: &str) -> Option<String> {
+        self.traces
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, t)| t.job_id == job_id)
+            .map(|(idx, _)| format!("oracle:ev:{}", idx + 1))
+    }
+
     pub fn begin_job(&mut self, provider_id: &str, ctx: DecisionContext) -> Result<()> {
+        self.begin_job_traced(provider_id, ctx, None, Vec::new())
+    }
+
+    fn begin_job_traced(
+        &mut self,
+        provider_id: &str,
+        ctx: DecisionContext,
+        correlation_id: Option<String>,
+        cause_event_ids: Vec<String>,
+    ) -> Result<()> {
         let hash = ctx.context_hash();
         // Idempotent begin with same job_id and context_hash; conflict on different hash (spec 18).
         if let Some(existing) = self.jobs.get(&ctx.job_id) {
@@ -379,8 +439,9 @@ impl DecisionRuntime {
             }
             return Err(e);
         }
+        let job_id = ctx.job_id.clone();
         self.jobs.insert(
-            ctx.job_id.clone(),
+            job_id.clone(),
             JobRecord {
                 provider_id: provider_id.into(),
                 context: ctx,
@@ -392,20 +453,37 @@ impl DecisionRuntime {
                 priority: 0,
                 triggers: Vec::new(),
                 failure: None,
+                reason_code: None,
+                correlation_id: correlation_id.or(Some(job_id)),
+                cause_event_ids,
             },
         );
         Ok(())
     }
 
     pub fn advance_job(&mut self, job_id: &str, slice: &WorkBudget) -> Result<DecisionResult> {
-        let (provider_id, subject_id, stage_str, epoch, prev_work, ctx_hash) = {
+        self.advance_job_traced(job_id, slice, None, &[])
+    }
+
+    fn advance_job_traced(
+        &mut self,
+        job_id: &str,
+        slice: &WorkBudget,
+        correlation_id: Option<String>,
+        extra_causes: &[String],
+    ) -> Result<DecisionResult> {
+        let (provider_id, subject_id, stage_str, epoch, prev_work, ctx_hash, observer_scope, corr, causes) = {
             let j = self
                 .jobs
-                .get(job_id)
+                .get_mut(job_id)
                 .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown job {job_id}")))?;
             if j.cancelled || j.status == JobStatus::Cancelled {
                 return Err(NexusError::new(ErrorCode::InvalidTransition, format!("job {job_id} was cancelled")));
             }
+            if let Some(c) = correlation_id {
+                j.correlation_id = Some(c);
+            }
+            merge_causes(&mut j.cause_event_ids, extra_causes);
             (
                 j.provider_id.clone(),
                 j.context.subject_id.clone(),
@@ -413,14 +491,22 @@ impl DecisionRuntime {
                 j.context.decision_epoch,
                 j.work_used.clone(),
                 j.context_hash.clone(),
+                effective_observer_scope(&j.context),
+                j.correlation_id.clone(),
+                j.cause_event_ids.clone(),
             )
         };
         self.validate_authority(&subject_id, &stage_str, epoch, &provider_id)?;
         let ctx_clone = self.jobs.get(job_id).unwrap().context.clone();
+        if ctx_clone.logical_tick > self.current_tick {
+            self.current_tick = ctx_clone.logical_tick;
+        }
+        let tick = self.current_tick;
         if let Err(e) = self.validate_context_frontier(&ctx_clone) {
             if let Some(j) = self.jobs.get_mut(job_id) {
                 j.cancelled = true;
                 j.status = JobStatus::Cancelled;
+                j.reason_code = Some("STALE_CONTEXT".into());
             }
             self.traces.push(DecisionTrace {
                 job_id: job_id.into(),
@@ -430,6 +516,11 @@ impl DecisionRuntime {
                 result_id: String::new(),
                 status: JobStatus::Cancelled,
                 reason_code: "STALE_CONTEXT".into(),
+                work_used: prev_work,
+                tick,
+                observer_scope,
+                correlation_id: corr,
+                cause_event_ids: causes,
             });
             return Err(e);
         }
@@ -452,10 +543,29 @@ impl DecisionRuntime {
             Err(e) => {
                 // Failure isolation: mark failed provider without stopping unrelated scopes (D-33).
                 reg.lifecycle = ProviderLifecycle::Failed;
-                if let Some(j) = self.jobs.get_mut(job_id) {
+                let fail_reason = e.code.as_str().to_string();
+                let used = if let Some(j) = self.jobs.get_mut(job_id) {
                     j.status = JobStatus::Failed;
                     j.failure = Some(e.code);
-                }
+                    j.reason_code = Some(fail_reason.clone());
+                    j.work_used.clone()
+                } else {
+                    prev_work
+                };
+                self.traces.push(DecisionTrace {
+                    job_id: job_id.into(),
+                    subject_id,
+                    provider_id,
+                    context_hash: ctx_hash,
+                    result_id: String::new(),
+                    status: JobStatus::Failed,
+                    reason_code: fail_reason,
+                    work_used: used,
+                    tick,
+                    observer_scope,
+                    correlation_id: corr,
+                    cause_event_ids: causes,
+                });
                 return Err(e);
             }
         };
@@ -476,6 +586,7 @@ impl DecisionRuntime {
             j.work_used = res.work_used.clone();
             j.status = JobStatus::BudgetExhausted;
             j.failure = Some(ErrorCode::WorkLimitReached);
+            j.reason_code = Some("WORK_LIMIT_EXCEEDED".into());
             self.traces.push(DecisionTrace {
                 job_id: job_id.into(),
                 subject_id,
@@ -484,6 +595,11 @@ impl DecisionRuntime {
                 result_id: String::new(),
                 status: JobStatus::BudgetExhausted,
                 reason_code: "WORK_LIMIT_EXCEEDED".into(),
+                work_used: res.work_used.clone(),
+                tick,
+                observer_scope,
+                correlation_id: corr,
+                cause_event_ids: causes,
             });
             return Err(NexusError::new(
                 ErrorCode::WorkLimitReached,
@@ -494,9 +610,22 @@ impl DecisionRuntime {
         let j = self.jobs.get_mut(job_id).unwrap();
         j.work_used = res.work_used.clone();
         j.status = res.status;
-        if res.status == JobStatus::Completed || res.status == JobStatus::Partial || res.status == JobStatus::BudgetExhausted {
+        if !res.reason_code.is_empty() {
+            j.reason_code = Some(res.reason_code.clone());
+        }
+        if matches!(
+            res.status,
+            JobStatus::Completed | JobStatus::Partial | JobStatus::BudgetExhausted | JobStatus::Failed | JobStatus::Unsupported
+        ) {
             self.accepted_result_ids.insert(res.result_id.clone());
             j.result = Some(res.clone());
+            if res.status == JobStatus::BudgetExhausted {
+                j.failure = Some(ErrorCode::WorkLimitReached);
+            } else if res.status == JobStatus::Unsupported {
+                j.failure = Some(ErrorCode::Unsupported);
+            } else if res.status == JobStatus::Failed && j.failure.is_none() {
+                j.failure = Some(ErrorCode::Internal);
+            }
             self.traces.push(DecisionTrace {
                 job_id: job_id.into(),
                 subject_id,
@@ -505,6 +634,11 @@ impl DecisionRuntime {
                 result_id: res.result_id.clone(),
                 status: res.status,
                 reason_code: res.reason_code.clone(),
+                work_used: res.work_used.clone(),
+                tick,
+                observer_scope,
+                correlation_id: corr,
+                cause_event_ids: causes,
             });
         }
         Ok(res)
@@ -512,35 +646,98 @@ impl DecisionRuntime {
 
     /// Accepts an asynchronous result from an external provider with fencing, cancellation, and deduplication checks (D-15, D-17, D-24).
     pub fn accept_external_result(&mut self, res: DecisionResult) -> Result<bool> {
-        let j = self
-            .jobs
-            .get_mut(&res.job_id)
-            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown job {}", res.job_id)))?;
-        // Cancelled job rejects late results (D-15).
-        if j.cancelled || j.status == JobStatus::Cancelled {
-            return Err(NexusError::new(ErrorCode::InvalidTransition, format!("job {} was cancelled; late result rejected", res.job_id)));
-        }
-        // Revoked / mismatched epoch rejected (D-17).
-        if res.decision_epoch != j.context.decision_epoch {
-            return Err(NexusError::new(ErrorCode::NotAuthorised, "external result has revoked/mismatched epoch"));
-        }
-        let (subject, scope, epoch, provider) =
-            (j.context.subject_id.clone(), j.context.stage.as_str().to_string(), j.context.decision_epoch, j.provider_id.clone());
+        self.accept_external_result_traced(res, None, &[])
+    }
+
+    pub(crate) fn accept_external_result_traced(
+        &mut self,
+        res: DecisionResult,
+        correlation_id: Option<String>,
+        extra_causes: &[String],
+    ) -> Result<bool> {
+        let (subject, scope, epoch, provider, prev_work, job_budget, ctx_hash, observer_scope) = {
+            let j = self
+                .jobs
+                .get(&res.job_id)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown job {}", res.job_id)))?;
+            // Cancelled job rejects late results (D-15).
+            if j.cancelled || j.status == JobStatus::Cancelled {
+                return Err(NexusError::new(ErrorCode::InvalidTransition, format!("job {} was cancelled; late result rejected", res.job_id)));
+            }
+            // Revoked / mismatched epoch rejected (D-17).
+            if res.decision_epoch != j.context.decision_epoch {
+                return Err(NexusError::new(ErrorCode::NotAuthorised, "external result has revoked/mismatched epoch"));
+            }
+            (
+                j.context.subject_id.clone(),
+                j.context.stage.as_str().to_string(),
+                j.context.decision_epoch,
+                j.provider_id.clone(),
+                j.work_used.clone(),
+                j.context.budget.clone(),
+                j.context_hash.clone(),
+                effective_observer_scope(&j.context),
+            )
+        };
         self.validate_authority(&subject, &scope, epoch, &provider)?;
-        let j = self.jobs.get_mut(&res.job_id).unwrap();
+        // Reject decreasing work counters (spec 12) and budget overruns (D-13).
+        WorkBudget::validate_monotonic(&prev_work, &res.work_used)?;
+        if job_budget.exceeds(&res.work_used) {
+            return Err(NexusError::new(
+                ErrorCode::WorkLimitReached,
+                format!("external result for {} exceeded job budget", res.job_id),
+            ));
+        }
         // Duplicate result deduplication (D-24): return Ok(false) without re-dispatching.
         if !self.accepted_result_ids.insert(res.result_id.clone()) {
             return Ok(false);
         }
-        j.status = res.status;
-        j.result = Some(res.clone());
+        let tick = self.current_tick;
+        let (corr, causes) = {
+            let j = self.jobs.get_mut(&res.job_id).unwrap();
+            if let Some(c) = correlation_id {
+                j.correlation_id = Some(c);
+            }
+            merge_causes(&mut j.cause_event_ids, extra_causes);
+            j.status = res.status;
+            j.work_used = res.work_used.clone();
+            if !res.reason_code.is_empty() {
+                j.reason_code = Some(res.reason_code.clone());
+            }
+            j.result = Some(res.clone());
+            (j.correlation_id.clone(), j.cause_event_ids.clone())
+        };
+        if matches!(
+            res.status,
+            JobStatus::Completed | JobStatus::Partial | JobStatus::BudgetExhausted | JobStatus::Failed | JobStatus::Unsupported
+        ) {
+            self.traces.push(DecisionTrace {
+                job_id: res.job_id.clone(),
+                subject_id: subject,
+                provider_id: provider,
+                context_hash: ctx_hash,
+                result_id: res.result_id.clone(),
+                status: res.status,
+                reason_code: res.reason_code.clone(),
+                work_used: res.work_used.clone(),
+                tick,
+                observer_scope,
+                correlation_id: corr,
+                cause_event_ids: causes,
+            });
+        }
         Ok(true)
     }
 
     /// `decision.begin` as data: `{provider_id, context}` begins the job at once. With any of `triggers` (a list in
     /// `JobTrigger::to_value`'s form), `priority` or `due_tick`, the job is scheduled instead, due at `due_tick` (the
     /// context's logical tick when omitted), and runs when `decision.advance` steps the scheduler. Returns the job id.
-    fn begin_from_parameters(&mut self, parameters: &Value) -> Result<String> {
+    fn begin_from_parameters(
+        &mut self,
+        parameters: &Value,
+        correlation_id: Option<String>,
+        cause_event_ids: Vec<String>,
+    ) -> Result<String> {
         let provider_id = nexus::message::req_str(parameters, "provider_id")?;
         let ctx = DecisionContext::from_value(nexus::message::req(parameters, "context")?)?;
         let job_id = ctx.job_id.clone();
@@ -558,22 +755,30 @@ impl DecisionRuntime {
         };
         let (priority, due_tick) = (int("priority")?, int("due_tick")?);
         if triggers.is_none() && priority.is_none() && due_tick.is_none() {
-            self.begin_job(&provider_id, ctx)?;
+            self.begin_job_traced(&provider_id, ctx, correlation_id, cause_event_ids)?;
         } else {
             let tick = ctx.logical_tick;
-            let job = ScheduledJob::new(&provider_id, ctx, priority.unwrap_or(0), due_tick.unwrap_or(tick), tick);
-            self.schedule_job(job.with_triggers(triggers.unwrap_or_default()))?;
+            let mut job = ScheduledJob::new(&provider_id, ctx, priority.unwrap_or(0), due_tick.unwrap_or(tick), tick)
+                .with_triggers(triggers.unwrap_or_default());
+            job.correlation_id = correlation_id.or_else(|| Some(job_id.clone()));
+            job.cause_event_ids = cause_event_ids;
+            self.schedule_job(job)?;
         }
         Ok(job_id)
     }
 
     /// `decision.advance` as data: `{job_id, budget}` advances that job by one slice; `{tick, max_jobs?, budget}`
     /// steps the scheduler at `tick`, running up to `max_jobs` (default 1) due jobs. Returns the results.
-    fn advance_from_parameters(&mut self, parameters: &Value) -> Result<Vec<DecisionResult>> {
+    fn advance_from_parameters(
+        &mut self,
+        parameters: &Value,
+        correlation_id: Option<String>,
+        cause_event_ids: &[String],
+    ) -> Result<Vec<DecisionResult>> {
         let budget = WorkBudget::from_value(nexus::message::req(parameters, "budget")?)?;
         if let Some(job_id) = parameters.get("job_id") {
             let job_id = job_id.as_str().ok_or_else(|| bad("job_id must be a string"))?;
-            return Ok(vec![self.advance_job(job_id, &budget)?]);
+            return Ok(vec![self.advance_job_traced(job_id, &budget, correlation_id, cause_event_ids)?]);
         }
         let tick = req_int(parameters, "tick")?;
         let max_jobs = match parameters.get("max_jobs") {
@@ -586,7 +791,12 @@ impl DecisionRuntime {
 
     /// `decision.outcome` as data: `{provider_id, outcome_id, job_id?, subject_id?, outcome}`, delivered through
     /// `deliver_outcome`. Returns whether it was applied (false: a repeated outcome id).
-    fn outcome_from_parameters(&mut self, parameters: &Value) -> Result<bool> {
+    fn outcome_from_parameters(
+        &mut self,
+        parameters: &Value,
+        correlation_id: Option<String>,
+        cause_event_ids: &[String],
+    ) -> Result<bool> {
         let provider_id = req_str(parameters, "provider_id")?;
         let outcome_id = req_str(parameters, "outcome_id")?;
         let mut delivered = vec![("outcome", req(parameters, "outcome")?.clone())];
@@ -597,23 +807,75 @@ impl DecisionRuntime {
                 Some(other) => return Err(bad(&format!("{k} must be a string, not {other:?}"))),
             }
         }
-        self.deliver_outcome(&provider_id, &outcome_id, &Value::map(delivered))
+        self.deliver_outcome_traced(&provider_id, &outcome_id, &Value::map(delivered), correlation_id, cause_event_ids)
     }
 
     pub fn cancel_job(&mut self, job_id: &str) -> Result<()> {
-        let provider_id = {
-            let j = self
-                .jobs
-                .get_mut(job_id)
-                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown job {job_id}")))?;
+        self.cancel_job_with_reason(job_id, "CANCELLED")
+    }
+
+    /// Cancels a running, partial, waiting, or queued job with an explicit reason code, preserving cumulative
+    /// `work_used` and recording a `decision.cancelled` trace (ORACLE §10, §11; OR-R01.T4). Refuses already-terminal
+    /// jobs with `InvalidTransition`.
+    pub fn cancel_job_with_reason(&mut self, job_id: &str, reason: &str) -> Result<()> {
+        let reason_code = if reason.is_empty() { "CANCELLED" } else { reason };
+        if let Some(j) = self.jobs.get(job_id) {
+            if j.status.is_terminal() {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("job {job_id} is already {}", j.status.as_str()),
+                ));
+            }
+        }
+        if let Some(j) = self.jobs.get_mut(job_id) {
             j.cancelled = true;
             j.status = JobStatus::Cancelled;
-            j.provider_id.clone()
-        };
-        if let Some(reg) = self.providers.get_mut(&provider_id) {
-            let _ = reg.provider.cancel(job_id);
+            j.reason_code = Some(reason_code.into());
+            let provider_id = j.provider_id.clone();
+            let subject_id = j.context.subject_id.clone();
+            let ctx_hash = j.context_hash.clone();
+            let work_used = j.work_used.clone();
+            let observer_scope = effective_observer_scope(&j.context);
+            let corr = j.correlation_id.clone();
+            let causes = j.cause_event_ids.clone();
+            if let Some(reg) = self.providers.get_mut(&provider_id) {
+                let _ = reg.provider.cancel(job_id);
+            }
+            self.traces.push(DecisionTrace {
+                job_id: job_id.into(),
+                subject_id,
+                provider_id,
+                context_hash: ctx_hash,
+                result_id: String::new(),
+                status: JobStatus::Cancelled,
+                reason_code: reason_code.into(),
+                work_used,
+                tick: self.current_tick,
+                observer_scope,
+                correlation_id: corr,
+                cause_event_ids: causes,
+            });
+            return Ok(());
         }
-        Ok(())
+        if let Some(pos) = self.queue.iter().position(|q| q.context.job_id == job_id) {
+            let q = self.queue.remove(pos);
+            self.traces.push(DecisionTrace {
+                job_id: q.context.job_id.clone(),
+                subject_id: q.context.subject_id.clone(),
+                provider_id: q.provider_id.clone(),
+                context_hash: q.context.context_hash(),
+                result_id: String::new(),
+                status: JobStatus::Cancelled,
+                reason_code: reason_code.into(),
+                work_used: BTreeMap::new(),
+                tick: self.current_tick,
+                observer_scope: effective_observer_scope(&q.context),
+                correlation_id: q.correlation_id,
+                cause_event_ids: q.cause_event_ids,
+            });
+            return Ok(());
+        }
+        Err(NexusError::new(ErrorCode::UnknownReference, format!("unknown job {job_id}")))
     }
 
     pub fn get_result(&self, job_id: &str) -> Option<&DecisionResult> {
@@ -621,6 +883,17 @@ impl DecisionRuntime {
     }
 
     pub fn deliver_outcome(&mut self, provider_id: &str, outcome_id: &str, outcome: &Value) -> Result<bool> {
+        self.deliver_outcome_traced(provider_id, outcome_id, outcome, None, &[])
+    }
+
+    pub(crate) fn deliver_outcome_traced(
+        &mut self,
+        provider_id: &str,
+        outcome_id: &str,
+        outcome: &Value,
+        correlation_id: Option<String>,
+        extra_causes: &[String],
+    ) -> Result<bool> {
         // Repeated outcome notification must not apply adaptation twice (spec 18). The id is recorded as applied only
         // once the provider has taken the outcome, so a delivery that fails is retried, not dropped as a duplicate.
         if self.applied_outcomes.contains(outcome_id) {
@@ -647,7 +920,7 @@ impl DecisionRuntime {
         });
 
         // Check if any job for this provider/subject/job declared an UnexpectedOutcome trigger (spec 11.2, OR-02.T3).
-        let matching_jobs: Vec<(String, DecisionContext, i64, Vec<JobTrigger>)> = self
+        let matching_jobs: Vec<(String, DecisionContext, i64, Vec<JobTrigger>, Option<String>)> = self
             .jobs
             .values()
             .filter(|j| j.provider_id == provider_id)
@@ -659,10 +932,17 @@ impl DecisionRuntime {
                     _ => false,
                 })
             })
-            .map(|j| (j.provider_id.clone(), j.context.clone(), j.priority, j.triggers.clone()))
+            .map(|j| (j.provider_id.clone(), j.context.clone(), j.priority, j.triggers.clone(), j.correlation_id.clone()))
             .collect();
 
-        for (prov_id, orig_ctx, priority, triggers) in matching_jobs {
+        for (prov_id, orig_ctx, priority, triggers, orig_corr) in matching_jobs {
+            let mut reeval_causes = Vec::new();
+            if let Some(prev_ev) = self.latest_event_id_for_job(&orig_ctx.job_id) {
+                reeval_causes.push(prev_ev);
+            }
+            merge_causes(&mut reeval_causes, extra_causes);
+            let reeval_corr = correlation_id.clone().or(orig_corr);
+
             // Who reevaluates (spec 6.2; D-17): where the subject's scope has a decision lease, its current holder at its
             // current epoch, which after a transfer is not the provider that made the original decision; where the
             // lease is revoked with no holder, nobody, and nothing is queued (spec 6.2: "Suspend new jobs in the
@@ -678,6 +958,11 @@ impl DecisionRuntime {
                         result_id: String::new(),
                         status: JobStatus::Cancelled,
                         reason_code: "REVOKED_EPOCH".into(),
+                        work_used: BTreeMap::new(),
+                        tick: self.current_tick,
+                        observer_scope: effective_observer_scope(&orig_ctx),
+                        correlation_id: reeval_corr,
+                        cause_event_ids: reeval_causes,
                     });
                     continue;
                 }
@@ -698,6 +983,11 @@ impl DecisionRuntime {
                         result_id: String::new(),
                         status: JobStatus::Cancelled,
                         reason_code: "OBSOLETE_SUPERSEDED".into(),
+                        work_used: BTreeMap::new(),
+                        tick: self.current_tick,
+                        observer_scope: effective_observer_scope(&q.context),
+                        correlation_id: q.correlation_id,
+                        cause_event_ids: q.cause_event_ids,
                     });
                 } else {
                     kept.push(q);
@@ -737,6 +1027,8 @@ impl DecisionRuntime {
                 due_tick: self.current_tick,
                 enqueued_tick: self.current_tick,
                 triggers,
+                correlation_id: reeval_corr,
+                cause_event_ids: reeval_causes,
             });
         }
         Ok(true)
@@ -852,6 +1144,11 @@ impl DecisionRuntime {
                     result_id: String::new(),
                     status: JobStatus::Expired,
                     reason_code: "DEADLINE_EXPIRED".into(),
+                    work_used: BTreeMap::new(),
+                    tick: current_tick,
+                    observer_scope: effective_observer_scope(&q.context),
+                    correlation_id: q.correlation_id,
+                    cause_event_ids: q.cause_event_ids,
                 });
                 continue;
             }
@@ -864,6 +1161,11 @@ impl DecisionRuntime {
                     result_id: String::new(),
                     status: JobStatus::Cancelled,
                     reason_code: "REVOKED_EPOCH".into(),
+                    work_used: BTreeMap::new(),
+                    tick: current_tick,
+                    observer_scope: effective_observer_scope(&q.context),
+                    correlation_id: q.correlation_id,
+                    cause_event_ids: q.cause_event_ids,
                 });
                 continue;
             }
@@ -876,6 +1178,11 @@ impl DecisionRuntime {
                     result_id: String::new(),
                     status: JobStatus::Cancelled,
                     reason_code: "STALE_CONTEXT".into(),
+                    work_used: BTreeMap::new(),
+                    tick: current_tick,
+                    observer_scope: effective_observer_scope(&q.context),
+                    correlation_id: q.correlation_id,
+                    cause_event_ids: q.cause_event_ids,
                 });
                 continue;
             }
@@ -901,8 +1208,10 @@ impl DecisionRuntime {
             let orig_ctx = job.context.clone();
             let orig_priority = job.priority;
             let orig_triggers = job.triggers.clone();
+            let orig_corr = job.correlation_id.clone();
+            let orig_causes = job.cause_event_ids.clone();
 
-            self.begin_job(&job.provider_id, job.context)?;
+            self.begin_job_traced(&job.provider_id, job.context, job.correlation_id, job.cause_event_ids)?;
             if let Some(rec) = self.jobs.get_mut(&job_id) {
                 rec.priority = orig_priority;
                 rec.triggers = orig_triggers.clone();
@@ -921,6 +1230,8 @@ impl DecisionRuntime {
                     due_tick: current_tick.saturating_add(every_ticks),
                     enqueued_tick: current_tick,
                     triggers: orig_triggers,
+                    correlation_id: orig_corr,
+                    cause_event_ids: orig_causes,
                 });
             }
         }
@@ -1046,6 +1357,9 @@ impl DecisionRuntime {
                     ("triggers", Value::List(j.triggers.iter().map(JobTrigger::to_value).collect())),
                     ("work_used", counts_to_value(&j.work_used)),
                     ("failure", j.failure.map_or(Value::Null, |c| c.as_str().into())),
+                    ("reason_code", j.reason_code.as_deref().map_or(Value::Null, Value::from)),
+                    ("correlation_id", j.correlation_id.as_deref().map_or(Value::Null, Value::from)),
+                    ("cause_event_ids", Value::List(j.cause_event_ids.iter().map(|s| s.as_str().into()).collect())),
                 ])
             })
             .collect();
@@ -1094,8 +1408,11 @@ impl DecisionRuntime {
             return Err(bad("oracle checkpoint checksum mismatch"));
         }
         let version = req_int(body, "version")?;
-        if version != 1 && version != CHECKPOINT_VERSION {
-            return Err(bad(&format!("oracle checkpoint version {version} is not supported (1 or {CHECKPOINT_VERSION})")));
+        if version != 1 && version != 2 && version != CHECKPOINT_VERSION {
+            return Err(NexusError::new(
+                ErrorCode::IncompatibleVersion,
+                format!("oracle checkpoint version {version} is not supported (1, 2 or {CHECKPOINT_VERSION})"),
+            ));
         }
         let list = |k: &str| -> &[Value] { body.get(k).and_then(Value::as_list).unwrap_or(&[]) };
         let str_set = |k: &str| -> BTreeSet<String> { list(k).iter().filter_map(|x| x.as_str().map(str::to_string)).collect() };
@@ -1125,6 +1442,13 @@ impl DecisionRuntime {
                 Some(Value::Str(code)) => Some(ErrorCode::parse(code).ok_or_else(|| bad(&format!("unknown error code {code}")))?),
                 Some(other) => return Err(bad(&format!("a job's failure is an error code, not {other:?}"))),
             };
+            let reason_code = jv.get("reason_code").and_then(Value::as_str).map(str::to_string);
+            let correlation_id = jv.get("correlation_id").and_then(Value::as_str).map(str::to_string);
+            let cause_event_ids = jv
+                .get("cause_event_ids")
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default();
             jobs.insert(
                 ctx.job_id.clone(),
                 JobRecord {
@@ -1138,6 +1462,9 @@ impl DecisionRuntime {
                     priority: jv.get("priority").and_then(Value::as_int).unwrap_or(0),
                     triggers,
                     failure,
+                    reason_code,
+                    correlation_id,
+                    cause_event_ids,
                 },
             );
         }
@@ -1254,8 +1581,8 @@ impl DecisionRuntime {
     }
 }
 
-/// The version of `DecisionRuntime::export_checkpoint`'s body.
-pub const CHECKPOINT_VERSION: i64 = 2;
+/// The version of `DecisionRuntime::export_checkpoint`'s body (v1 and v2 restore via explicit migration).
+pub const CHECKPOINT_VERSION: i64 = 3;
 
 fn counts_to_value(counts: &BTreeMap<String, u64>) -> Value {
     Value::Map(counts.iter().map(|(k, v)| (k.clone(), Value::Int(*v as i64))).collect())
@@ -1277,16 +1604,23 @@ fn counts_from_value(v: Option<&Value>) -> Result<BTreeMap<String, u64>> {
 }
 
 impl ScheduledJob {
-    /// As data: `{provider_id, context, priority, due_tick, enqueued_tick, triggers}`.
+    /// As data: `{provider_id, context, priority, due_tick, enqueued_tick, triggers, correlation_id?, cause_event_ids?}`.
     pub fn to_value(&self) -> Value {
-        Value::map([
-            ("provider_id", self.provider_id.as_str().into()),
+        let mut fields = vec![
+            ("provider_id", Value::from(self.provider_id.as_str())),
             ("context", self.context.to_value()),
             ("priority", Value::Int(self.priority)),
             ("due_tick", Value::Int(self.due_tick)),
             ("enqueued_tick", Value::Int(self.enqueued_tick)),
             ("triggers", Value::List(self.triggers.iter().map(JobTrigger::to_value).collect())),
-        ])
+        ];
+        if let Some(c) = &self.correlation_id {
+            fields.push(("correlation_id", c.as_str().into()));
+        }
+        if !self.cause_event_ids.is_empty() {
+            fields.push(("cause_event_ids", Value::List(self.cause_event_ids.iter().map(|s| s.as_str().into()).collect())));
+        }
+        Value::map(fields)
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -1297,6 +1631,12 @@ impl ScheduledJob {
             due_tick: req_int(v, "due_tick")?,
             enqueued_tick: req_int(v, "enqueued_tick")?,
             triggers: v.get("triggers").and_then(Value::as_list).unwrap_or(&[]).iter().map(JobTrigger::from_value).collect::<Result<_>>()?,
+            correlation_id: v.get("correlation_id").and_then(Value::as_str).map(str::to_string),
+            cause_event_ids: v
+                .get("cause_event_ids")
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
         })
     }
 }
@@ -1332,28 +1672,53 @@ impl ConfirmedOutcome {
 }
 
 impl DecisionTrace {
-    /// As data: `{job_id, subject_id, provider_id, context_hash, result_id, status, reason_code}`.
+    /// As data: `{job_id, subject_id, provider_id, context_hash, result_id, status, reason_code, work_used, tick, observer_scope, correlation_id?, cause_event_ids?}`.
     pub fn to_value(&self) -> Value {
-        Value::map([
-            ("job_id", self.job_id.as_str().into()),
+        let mut fields = vec![
+            ("job_id", Value::from(self.job_id.as_str())),
             ("subject_id", self.subject_id.as_str().into()),
             ("provider_id", self.provider_id.as_str().into()),
             ("context_hash", self.context_hash.as_str().into()),
             ("result_id", self.result_id.as_str().into()),
             ("status", self.status.as_str().into()),
             ("reason_code", self.reason_code.as_str().into()),
-        ])
+            ("work_used", counts_to_value(&self.work_used)),
+            ("tick", Value::Int(self.tick)),
+            ("observer_scope", self.observer_scope.as_str().into()),
+        ];
+        if let Some(c) = &self.correlation_id {
+            fields.push(("correlation_id", c.as_str().into()));
+        }
+        if !self.cause_event_ids.is_empty() {
+            fields.push(("cause_event_ids", Value::List(self.cause_event_ids.iter().map(|s| s.as_str().into()).collect())));
+        }
+        Value::map(fields)
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
+        let subject_id = req_str(v, "subject_id")?;
+        let observer_scope = v
+            .get("observer_scope")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| subject_id.clone());
         Ok(DecisionTrace {
             job_id: req_str(v, "job_id")?,
-            subject_id: req_str(v, "subject_id")?,
+            subject_id,
             provider_id: req_str(v, "provider_id")?,
             context_hash: req_str(v, "context_hash")?,
             result_id: req_str(v, "result_id")?,
             status: JobStatus::parse(&req_str(v, "status")?)?,
             reason_code: req_str(v, "reason_code")?,
+            work_used: counts_from_value(v.get("work_used"))?,
+            tick: v.get("tick").and_then(Value::as_int).unwrap_or(0),
+            observer_scope,
+            correlation_id: v.get("correlation_id").and_then(Value::as_str).map(str::to_string),
+            cause_event_ids: v
+                .get("cause_event_ids")
+                .and_then(Value::as_list)
+                .map(|l| l.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default(),
         })
     }
 }
@@ -1383,7 +1748,7 @@ impl nexus::Provider for DecisionRuntime {
         Ok(nexus::Frontier {
             revision: nexus::Revision(format!("r{}", self.traces.len())),
             cursor: self.traces.len() as u64,
-            tick: 0,
+            tick: self.current_tick,
         })
     }
 
@@ -1423,27 +1788,40 @@ impl nexus::Provider for DecisionRuntime {
         let events = slice
             .iter()
             .enumerate()
-            .filter(|_| observer.may_read("public"))
-            .map(|(i, t)| nexus::Event {
-                event_id: format!("oracle:ev:{}", after + i as u64 + 1),
-                source: "oracle:runtime".into(),
-                sequence: after + i as u64 + 1,
-                tick: 0,
-                event_type: crate::protocol::messages::journal_event_type(t.status),
-                actor_id: Some(t.subject_id.clone()),
-                subject_ids: vec![t.subject_id.clone()],
-                payload: Value::map([
-                    ("job_id", t.job_id.as_str().into()),
+            .map(|(i, t)| {
+                let (visibility, witnesses) = if t.observer_scope == nexus::provider::PUBLIC_POLICY {
+                    (nexus::provider::PUBLIC_POLICY.to_string(), None)
+                } else if t.observer_scope.is_empty() || t.observer_scope == t.subject_id {
+                    (nexus::provider::WITNESSED.to_string(), Some(vec![Value::from(t.subject_id.as_str())]))
+                } else {
+                    (t.observer_scope.clone(), None)
+                };
+                let mut payload_fields = vec![
+                    ("job_id", Value::from(t.job_id.as_str())),
                     ("result_id", t.result_id.as_str().into()),
                     ("status", t.status.as_str().into()),
                     ("reason_code", t.reason_code.as_str().into()),
-                ]),
-                cause_event_ids: vec![],
-                correlation_id: Some(t.job_id.clone()),
-                visibility: "public".into(),
-                schema_version: 1,
+                    ("work_used", counts_to_value(&t.work_used)),
+                ];
+                if let Some(w) = witnesses {
+                    payload_fields.push(("witnesses", Value::List(w)));
+                }
+                nexus::Event {
+                    event_id: format!("oracle:ev:{}", after + i as u64 + 1),
+                    source: "oracle:runtime".into(),
+                    sequence: after + i as u64 + 1,
+                    tick: t.tick,
+                    event_type: crate::protocol::messages::journal_event_type(t.status),
+                    actor_id: Some(t.subject_id.clone()),
+                    subject_ids: vec![t.subject_id.clone()],
+                    payload: Value::map(payload_fields),
+                    cause_event_ids: t.cause_event_ids.clone(),
+                    correlation_id: t.correlation_id.clone().or_else(|| Some(t.job_id.clone())),
+                    visibility,
+                    schema_version: 1,
+                }
             })
-            .filter(|e| filter.matches(e))
+            .filter(|e| nexus::provider::event_readable(e, observer) && filter.matches(e))
             .collect();
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.get_frontier("oracle")? })
     }
@@ -1464,32 +1842,39 @@ impl nexus::Provider for DecisionRuntime {
             return Err(NexusError::new(ErrorCode::DuplicateConflict, format!("{} reused with different payload", intent.operation_id)));
         }
         let mut r = nexus::Receipt::new(&intent.operation_id, nexus::Status::Rejected);
-        let outcome: Result<()> = match intent.action_type.as_str() {
-            messages::BEGIN => self.begin_from_parameters(&intent.parameters).map(|job_id| {
-                r.status = nexus::Status::Accepted;
-                r.message = format!("job {job_id} began");
-                r.external_task_id = Some(job_id);
-            }),
-            messages::ADVANCE => self.advance_from_parameters(&intent.parameters).map(|results| {
-                r.status = nexus::Status::Completed;
-                r.message = format!("{} result(s)", results.len());
-                r.details = Value::map([("oracle", Value::map([("results", Value::List(results.iter().map(DecisionResult::to_value).collect()))]))]);
-            }),
-            messages::OUTCOME => self.outcome_from_parameters(&intent.parameters).map(|applied| {
-                r.status = nexus::Status::Completed;
-                r.message = if applied { "outcome applied".into() } else { "outcome already applied".into() };
-                r.details = Value::map([("oracle", Value::map([("applied", Value::Bool(applied))]))]);
-            }),
-            other => Err(NexusError::new(
-                ErrorCode::Unsupported,
-                format!("oracle takes {}, {} and {}; not {other}", messages::BEGIN, messages::ADVANCE, messages::OUTCOME),
-            )),
-        };
+        let traces_before = self.traces.len();
+        let outcome: Result<()> = (|| -> Result<()> {
+            let corr = intent.correlation_id()?.map(str::to_string);
+            let causes = intent.causation_refs()?;
+            let params = intent.domain_parameters();
+            match intent.action_type.as_str() {
+                messages::BEGIN => self.begin_from_parameters(&params, corr, causes).map(|job_id| {
+                    r.status = nexus::Status::Accepted;
+                    r.message = format!("job {job_id} began");
+                    r.external_task_id = Some(job_id);
+                }),
+                messages::ADVANCE => self.advance_from_parameters(&params, corr, &causes).map(|results| {
+                    r.status = nexus::Status::Completed;
+                    r.message = format!("{} result(s)", results.len());
+                    r.details = Value::map([("oracle", Value::map([("results", Value::List(results.iter().map(DecisionResult::to_value).collect()))]))]);
+                }),
+                messages::OUTCOME => self.outcome_from_parameters(&params, corr, &causes).map(|applied| {
+                    r.status = nexus::Status::Completed;
+                    r.message = if applied { "outcome applied".into() } else { "outcome already applied".into() };
+                    r.details = Value::map([("oracle", Value::map([("applied", Value::Bool(applied))]))]);
+                }),
+                other => Err(NexusError::new(
+                    ErrorCode::Unsupported,
+                    format!("oracle takes {}, {} and {}; not {other}", messages::BEGIN, messages::ADVANCE, messages::OUTCOME),
+                )),
+            }
+        })();
         if let Err(e) = outcome {
             r.status = nexus::Status::Rejected;
             r.code = Some(e.code);
             r.message = e.message;
         }
+        r.event_refs = (traces_before..self.traces.len()).map(|i| format!("oracle:ev:{}", i + 1)).collect();
         r.authority_revision = Some(format!("r{}", self.traces.len()));
         self.nexus_receipts.insert(intent.operation_id.clone(), (hash, r.clone()));
         Ok(r)
@@ -1525,27 +1910,47 @@ impl nexus::Provider for DecisionRuntime {
                 // error details in a namespaced field"), so a caller reads it without parsing the message.
                 let mut native = vec![("job_status", Value::from(job.status.as_str()))];
                 if let Some(res) = &job.result {
-                    native.push(("result_id", res.result_id.as_str().into()));
-                    native.push(("result_kind", res.kind.as_str().into()));
-                    native.push(("reason_code", res.reason_code.as_str().into()));
+                    if res.status == job.status {
+                        native.push(("result_id", res.result_id.as_str().into()));
+                        native.push(("result_kind", res.kind.as_str().into()));
+                    }
                 }
+                if let Some(rc) = job.reason_code.as_deref().or_else(|| job.result.as_ref().map(|res| res.reason_code.as_str())) {
+                    if !rc.is_empty() {
+                        native.push(("reason_code", rc.into()));
+                    }
+                }
+                native.push(("work_used", counts_to_value(&job.work_used)));
                 native.push(("outcome_confirmed", Value::Bool(self.is_outcome_confirmed(job_id))));
                 out.details = Value::map([("oracle", Value::map(native))]);
             } else if let Some(q) = self.queue.iter().find(|q| q.context.job_id == *job_id) {
                 // Scheduled and not yet begun (spec 11: `queued`).
                 out.status = nexus::Status::Queued;
                 out.message = format!("job {job_id} queued, due at tick {}", q.due_tick);
-                out.details = Value::map([("oracle", Value::map([("job_status", JobStatus::Queued.as_str().into())]))]);
+                out.details = Value::map([(
+                    "oracle",
+                    Value::map([
+                        ("job_status", Value::from(JobStatus::Queued.as_str())),
+                        ("work_used", Value::map([])),
+                        ("outcome_confirmed", Value::Bool(false)),
+                    ]),
+                )]);
             } else if let Some(t) = self.traces.iter().rev().find(|t| t.job_id == *job_id) {
                 // Left the queue without beginning: expired at its deadline, or cancelled as obsolete or stale.
                 out.status = match t.status {
                     JobStatus::Expired => nexus::Status::Expired,
+                    JobStatus::Failed | JobStatus::BudgetExhausted | JobStatus::Unsupported => nexus::Status::Failed,
                     _ => nexus::Status::Cancelled,
                 };
                 out.message = format!("job {job_id} {}", t.status.as_str());
                 out.details = Value::map([(
                     "oracle",
-                    Value::map([("job_status", t.status.as_str().into()), ("reason_code", t.reason_code.as_str().into())]),
+                    Value::map([
+                        ("job_status", Value::from(t.status.as_str())),
+                        ("reason_code", t.reason_code.as_str().into()),
+                        ("work_used", counts_to_value(&t.work_used)),
+                        ("outcome_confirmed", Value::Bool(self.is_outcome_confirmed(job_id))),
+                    ]),
                 )]);
             }
         }
@@ -1553,18 +1958,29 @@ impl nexus::Provider for DecisionRuntime {
     }
 
     fn cancel(&mut self, operation_id: &str, reason: &str) -> Result<nexus::Receipt> {
-        if let Some((_, r)) = self.nexus_receipts.get(operation_id) {
-            if let Some(job_id) = r.external_task_id.clone() {
-                self.cancel_job(&job_id)?;
-            }
+        let current = self.status(operation_id)?;
+        if current.status.is_terminal() {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("operation {operation_id} is already {}", current.status.as_str()),
+            ));
         }
+        let reason_code = if reason.is_empty() { "CANCELLED" } else { reason };
+        let traces_before = self.traces.len();
+        if let Some(job_id) = current.external_task_id.clone() {
+            self.cancel_job_with_reason(&job_id, reason_code)?;
+        }
+        let new_events: Vec<String> = (traces_before..self.traces.len()).map(|i| format!("oracle:ev:{}", i + 1)).collect();
+        let auth_rev = format!("r{}", self.traces.len());
         let (_, r) = self
             .nexus_receipts
             .get_mut(operation_id)
             .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown operation {operation_id}")))?;
         r.status = nexus::Status::Cancelled;
-        r.message = reason.into();
-        Ok(r.clone())
+        r.message = reason_code.into();
+        r.authority_revision = Some(auth_rev);
+        r.event_refs.extend(new_events);
+        self.status(operation_id)
     }
 }
 
