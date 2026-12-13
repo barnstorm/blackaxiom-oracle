@@ -647,6 +647,17 @@ pub mod messages {
     pub const OUTCOME: &str = "decision.outcome";
     pub const CHECKPOINT: &str = "decision.checkpoint";
 
+    // Runtime contract operations beyond the 11 §18 external-service messages, defined once here (Rule 2;
+    // schemas/protocol_conformance.md):
+    /// Deliver an event trigger to the scheduler / active lease holder (ORACLE §11.2; OR-R02.T3).
+    pub const EVENT: &str = "decision.event";
+    /// Grant, transfer, or revoke a decision lease for `(subject_id, scope)` (ORACLE §6.2; OR-R02.T5).
+    pub const LEASE: &str = "decision.lease";
+    /// Register a live context frontier revision for `STALE_CONTEXT` validation (ORACLE §9; OR-R02.T5).
+    pub const FRONTIER: &str = "decision.frontier";
+    /// Drive same-tick provisional transactions: `prepare`, `commit`, or `abort` (ORACLE §20; OR-R02.T5).
+    pub const TRANSACTION: &str = "decision.transaction";
+
     /// The canonical `nexus::Envelope::schema_id` for an ORACLE message name (e.g. `"oracle:decision.begin"`).
     pub fn envelope_schema(msg_type: &str) -> String {
         format!("{ENVELOPE_NAMESPACE}{msg_type}")

@@ -214,14 +214,14 @@ pub struct DecisionRuntime {
     jobs: BTreeMap<String, JobRecord>,
     queue: Vec<ScheduledJob>,
     live_frontiers: BTreeMap<String, String>,
-    /// Deduplication set of accepted result IDs (D-24).
-    accepted_result_ids: BTreeSet<String>,
+    /// Deduplication map of accepted result IDs to canonical payload hash (D-24, NEXUS §9).
+    accepted_result_ids: BTreeMap<String, String>,
     /// Deduplication map of applied outcome IDs to canonical payload hash (spec 18, NEXUS §9; OR-R02.T2).
     applied_outcomes: BTreeMap<String, String>,
     /// Confirmed outcomes delivered via `deliver_outcome`, distinct from proposals (spec 10, OR-02.T3).
     confirmed_outcomes: Vec<ConfirmedOutcome>,
     traces: Vec<DecisionTrace>,
-    active_tx: Option<(String, BTreeMap<String, JobRecord>, BTreeSet<String>)>,
+    active_tx: Option<(String, BTreeMap<String, JobRecord>, BTreeMap<String, String>, Vec<ScheduledJob>)>,
     nexus_receipts: BTreeMap<String, (String, nexus::Receipt)>,
     current_tick: Tick,
     aging_rate: i64,
@@ -238,7 +238,7 @@ impl DecisionRuntime {
             jobs: BTreeMap::new(),
             queue: Vec::new(),
             live_frontiers: BTreeMap::new(),
-            accepted_result_ids: BTreeSet::new(),
+            accepted_result_ids: BTreeMap::new(),
             applied_outcomes: BTreeMap::new(),
             confirmed_outcomes: Vec::new(),
             traces: Vec::new(),
@@ -273,6 +273,93 @@ impl DecisionRuntime {
 
     pub fn validate_profile(&self, profile: &DecisionProfile, available_caps: &BTreeSet<String>) -> Result<Vec<String>> {
         profile.validate(&self.descriptors(), available_caps)
+    }
+
+    /// Configures a registered provider at a safe boundary (ORACLE §7, §18 `decision.configure`; OR-R02.T5).
+    /// Refuses unknown providers (`UnknownReference`), failed/stopped providers (`ProviderUnavailable`), and
+    /// reconfiguration mid-transaction or while the provider has active non-terminal jobs (`InvalidTransition`).
+    pub fn configure_provider(&mut self, provider_id: &str, config: &Value) -> Result<ProviderLifecycle> {
+        if self.active_tx.is_some() {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("cannot configure provider {provider_id} while a provisional transaction is active"),
+            ));
+        }
+        if self.jobs.values().any(|j| j.provider_id == provider_id && !j.status.is_terminal()) {
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("cannot configure provider {provider_id} while it has active non-terminal jobs"),
+            ));
+        }
+        let reg = self
+            .providers
+            .get_mut(provider_id)
+            .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {provider_id}")))?;
+        if matches!(reg.lifecycle, ProviderLifecycle::Failed | ProviderLifecycle::Stopped) {
+            return Err(NexusError::new(
+                ErrorCode::ProviderUnavailable,
+                format!("provider {provider_id} is {}", reg.lifecycle.as_str()),
+            ));
+        }
+        reg.provider.configure(config)?;
+        reg.lifecycle = ProviderLifecycle::Ready;
+        Ok(reg.lifecycle)
+    }
+
+    /// Drains all outbound canonical `nexus::Envelope` messages queued by registered external endpoint providers
+    /// in deterministic provider-ID order (ORACLE §17, §18; OR-R03.T3).
+    pub fn drain_external_outbox(&mut self) -> Vec<nexus::Envelope> {
+        let mut out = Vec::new();
+        for reg in self.providers.values_mut() {
+            out.extend(reg.provider.drain_outbox());
+        }
+        out
+    }
+
+    /// Revokes the active decision lease for `(subject_id, scope)` without granting a replacement, cancelling any
+    /// non-terminal running or queued jobs in that scope with `REVOKED_EPOCH` (ORACLE §6.2; OR-R02.T3, OR-R02.T5).
+    pub fn revoke_lease(&mut self, subject_id: &str, scope: &str) -> Result<DecisionLease> {
+        let key = (subject_id.to_string(), scope.to_string());
+        let lease = {
+            let l = self
+                .leases
+                .get_mut(&key)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("no lease for ({subject_id}, {scope})")))?;
+            l.active = false;
+            l.clone()
+        };
+        let to_cancel: Vec<String> = self
+            .jobs
+            .iter()
+            .filter(|(_, j)| j.context.subject_id == subject_id && j.context.stage.as_str() == scope && !j.status.is_terminal())
+            .map(|(id, _)| id.clone())
+            .collect();
+        for jid in to_cancel {
+            let _ = self.cancel_job_with_reason(&jid, "REVOKED_EPOCH");
+        }
+        let mut kept = Vec::with_capacity(self.queue.len());
+        for q in self.queue.drain(..) {
+            if q.context.subject_id == subject_id && q.context.stage.as_str() == scope {
+                self.traces.push(DecisionTrace {
+                    job_id: q.context.job_id.clone(),
+                    subject_id: q.context.subject_id.clone(),
+                    provider_id: q.provider_id.clone(),
+                    context_hash: q.context.context_hash(),
+                    result_id: String::new(),
+                    status: JobStatus::Cancelled,
+                    reason_code: "REVOKED_EPOCH".into(),
+                    work_used: BTreeMap::new(),
+                    tick: self.current_tick,
+                    observer_scope: effective_observer_scope(&q.context),
+                    correlation_id: q.correlation_id,
+                    cause_event_ids: q.cause_event_ids,
+                });
+            } else {
+                kept.push(q);
+            }
+        }
+        self.queue = kept;
+        Ok(lease)
     }
 
     // ---------------------------------------------------------------- authority & lease fencing (D-08, D-16, D-17)
@@ -617,7 +704,7 @@ impl DecisionRuntime {
             res.status,
             JobStatus::Completed | JobStatus::Partial | JobStatus::BudgetExhausted | JobStatus::Failed | JobStatus::Unsupported
         ) {
-            self.accepted_result_ids.insert(res.result_id.clone());
+            self.accepted_result_ids.insert(res.result_id.clone(), json::hash(&res.to_value()));
             j.result = Some(res.clone());
             if res.status == JobStatus::BudgetExhausted {
                 j.failure = Some(ErrorCode::WorkLimitReached);
@@ -688,10 +775,19 @@ impl DecisionRuntime {
                 format!("external result for {} exceeded job budget", res.job_id),
             ));
         }
-        // Duplicate result deduplication (D-24): return Ok(false) without re-dispatching.
-        if !self.accepted_result_ids.insert(res.result_id.clone()) {
-            return Ok(false);
+        // Duplicate result deduplication (D-24, NEXUS §9): identical payload returns Ok(false);
+        // conflicting payload with the same result_id is rejected DuplicateConflict without mutation.
+        let res_hash = json::hash(&res.to_value());
+        if let Some(prev_hash) = self.accepted_result_ids.get(&res.result_id) {
+            if prev_hash.is_empty() || prev_hash == &res_hash {
+                return Ok(false);
+            }
+            return Err(NexusError::new(
+                ErrorCode::DuplicateConflict,
+                format!("result {} already accepted with a different payload", res.result_id),
+            ));
         }
+        self.accepted_result_ids.insert(res.result_id.clone(), res_hash);
         let tick = self.current_tick;
         let (corr, causes) = {
             let j = self.jobs.get_mut(&res.job_id).unwrap();
@@ -735,11 +831,20 @@ impl DecisionRuntime {
     fn begin_from_parameters(
         &mut self,
         parameters: &Value,
+        execution_epoch: Option<u64>,
         correlation_id: Option<String>,
         cause_event_ids: Vec<String>,
     ) -> Result<String> {
         let provider_id = nexus::message::req_str(parameters, "provider_id")?;
         let ctx = DecisionContext::from_value(nexus::message::req(parameters, "context")?)?;
+        if let Some(ep) = execution_epoch {
+            if ep != ctx.decision_epoch {
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("intent execution_epoch {ep} does not match context decision_epoch {}", ctx.decision_epoch),
+                ));
+            }
+        }
         let job_id = ctx.job_id.clone();
         let triggers = match parameters.get("triggers") {
             None | Some(Value::Null) => None,
@@ -789,9 +894,198 @@ impl DecisionRuntime {
         self.step_scheduler(tick, max_jobs, &budget)
     }
 
+    /// `decision.describe` as data: `{provider_id?}` returns all registered provider descriptors (or one named
+    /// provider), each with its current lifecycle state (ORACLE §7, §18; OR-R02.T5).
+    fn describe_from_parameters(&self, parameters: &Value) -> Result<Vec<Value>> {
+        let provider_id = match parameters.get("provider_id") {
+            None | Some(Value::Null) => None,
+            Some(Value::Str(s)) if !s.is_empty() => Some(s.as_str()),
+            Some(other) => return Err(bad(&format!("provider_id must be a non-empty string, not {other:?}"))),
+        };
+        let to_entry = |reg: &RegisteredProvider| {
+            let mut map = reg.provider.descriptor().to_value().as_map().cloned().unwrap_or_default();
+            map.insert("lifecycle".into(), reg.lifecycle.as_str().into());
+            Value::Map(map)
+        };
+        if let Some(pid) = provider_id {
+            let reg = self
+                .providers
+                .get(pid)
+                .ok_or_else(|| NexusError::new(ErrorCode::UnknownReference, format!("unknown provider {pid}")))?;
+            Ok(vec![to_entry(reg)])
+        } else {
+            Ok(self.providers.values().map(to_entry).collect())
+        }
+    }
+
+    /// `decision.configure` as data: `{provider_id, config}` configures a registered provider (or `"oracle:runtime"`
+    /// for runtime scheduling parameters such as `aging_rate`) at a safe boundary (ORACLE §7, §18; OR-R02.T5).
+    pub(crate) fn configure_from_parameters(&mut self, parameters: &Value) -> Result<(String, ProviderLifecycle)> {
+        let provider_id = req_str(parameters, "provider_id")?;
+        let config = req(parameters, "config")?;
+        if provider_id == "oracle:runtime" {
+            let Some(m) = config.as_map() else {
+                return Err(bad("runtime config must be a map"));
+            };
+            if let Some(ar) = m.get("aging_rate") {
+                let n = ar.as_int().filter(|&n| n >= 0).ok_or_else(|| bad("aging_rate must be a non-negative integer"))?;
+                self.set_aging_rate(n);
+            }
+            return Ok((provider_id, ProviderLifecycle::Ready));
+        }
+        let lc = self.configure_provider(&provider_id, config)?;
+        Ok((provider_id, lc))
+    }
+
+    /// `decision.result` as data: `{result}` (or a `DecisionResult` map directly), delivered through
+    /// `accept_external_result_traced` (ORACLE §18; OR-R02.T5).
+    fn result_from_parameters(
+        &mut self,
+        parameters: &Value,
+        execution_epoch: Option<u64>,
+        correlation_id: Option<String>,
+        cause_event_ids: &[String],
+    ) -> Result<(bool, DecisionResult)> {
+        let res_val = parameters.get("result").unwrap_or(parameters);
+        let res = DecisionResult::from_value(res_val)?;
+        if let Some(ep) = execution_epoch {
+            if ep != res.decision_epoch {
+                return Err(NexusError::new(
+                    ErrorCode::NotAuthorised,
+                    format!("intent execution_epoch {ep} does not match result decision_epoch {}", res.decision_epoch),
+                ));
+            }
+        }
+        let accepted = self.accept_external_result_traced(res.clone(), correlation_id, cause_event_ids)?;
+        Ok((accepted, res))
+    }
+
+    /// `decision.event` as data: `{event_type, tick?, subject_id?, scope?, event_id?, payload?}`, delivered to the
+    /// scheduler and active lease holders (ORACLE §11.2; OR-R02.T3).
+    pub(crate) fn event_from_parameters(
+        &mut self,
+        parameters: &Value,
+        effective_tick: Option<Tick>,
+        execution_epoch: Option<u64>,
+        correlation_id: Option<String>,
+        cause_event_ids: &[String],
+    ) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+        let event_type = req_str(parameters, "event_type")?;
+        if event_type.is_empty() {
+            return Err(bad("event_type must not be empty"));
+        }
+        let tick = match parameters.get("tick") {
+            None | Some(Value::Null) => effective_tick.unwrap_or(self.current_tick),
+            Some(Value::Int(t)) => *t,
+            Some(other) => return Err(bad(&format!("tick must be an integer, not {other:?}"))),
+        };
+        let opt_nonempty = |k: &str| -> Result<Option<String>> {
+            match parameters.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.clone())),
+                Some(other) => Err(bad(&format!("{k} must be a non-empty string, not {other:?}"))),
+            }
+        };
+        let subject_id = opt_nonempty("subject_id")?;
+        let scope = opt_nonempty("scope")?;
+        let event_id = opt_nonempty("event_id")?;
+        let event_payload = parameters.get("payload").cloned();
+        if let Some(ep) = execution_epoch {
+            if let Some(sid) = subject_id.as_deref() {
+                if let Some(sc) = scope.as_deref() {
+                    self.validate_epoch(sid, sc, ep)?;
+                } else {
+                    for ((ls, lsc), _) in self.leases.iter() {
+                        if ls == sid {
+                            self.validate_epoch(ls, lsc, ep)?;
+                        }
+                    }
+                }
+            }
+        }
+        let mut all_causes = cause_event_ids.to_vec();
+        if let Some(eid) = &event_id {
+            merge_causes(&mut all_causes, std::slice::from_ref(eid));
+        }
+        Ok(self.deliver_event_traced(
+            &event_type,
+            subject_id.as_deref(),
+            scope.as_deref(),
+            tick,
+            event_id.as_deref(),
+            event_payload.as_ref(),
+            correlation_id,
+            &all_causes,
+        ))
+    }
+
+    /// `decision.lease` as data: `{op: "grant"|"transfer"|"revoke", subject_id, scope, provider_id?}` (ORACLE §6.2; OR-R02.T5).
+    fn lease_from_parameters(&mut self, parameters: &Value, execution_epoch: Option<u64>) -> Result<DecisionLease> {
+        let op = req_str(parameters, "op")?;
+        let subject_id = req_str(parameters, "subject_id")?;
+        let scope = req_str(parameters, "scope")?;
+        if subject_id.is_empty() || scope.is_empty() {
+            return Err(bad("subject_id and scope must not be empty"));
+        }
+        if let Some(ep) = execution_epoch {
+            if op != "grant" {
+                self.validate_epoch(&subject_id, &scope, ep)?;
+            }
+        }
+        match op.as_str() {
+            "grant" => {
+                let provider_id = req_str(parameters, "provider_id")?;
+                self.grant_lease(&subject_id, &scope, &provider_id)
+            }
+            "transfer" => {
+                let provider_id = req_str(parameters, "provider_id")?;
+                self.transfer_lease(&subject_id, &scope, &provider_id)
+            }
+            "revoke" => self.revoke_lease(&subject_id, &scope),
+            other => Err(bad(&format!("unknown lease op {other:?} (expected grant, transfer, or revoke)"))),
+        }
+    }
+
+    /// `decision.frontier` as data: `{scope, revision, tick?}` registers a live frontier revision (ORACLE §9; OR-R02.T5).
+    fn frontier_from_parameters(&mut self, parameters: &Value) -> Result<(String, String)> {
+        let scope = req_str(parameters, "scope")?;
+        let revision = req_str(parameters, "revision")?;
+        if scope.is_empty() || revision.is_empty() {
+            return Err(bad("frontier scope and revision must not be empty"));
+        }
+        if let Some(tv) = parameters.get("tick") {
+            let t = tv.as_int().ok_or_else(|| bad("frontier tick must be an integer"))?;
+            if t < self.current_tick {
+                return Err(NexusError::new(
+                    ErrorCode::PreconditionFailed,
+                    format!("frontier tick {t} precedes runtime current_tick {}", self.current_tick),
+                ));
+            }
+            self.current_tick = t;
+        }
+        self.set_frontier(&scope, &revision);
+        Ok((scope, revision))
+    }
+
+    /// `decision.transaction` as data: `{phase: "prepare"|"commit"|"abort", tx_id}` (ORACLE §20; OR-R02.T5).
+    fn transaction_from_parameters(&mut self, parameters: &Value) -> Result<(String, String)> {
+        let phase = req_str(parameters, "phase")?;
+        let tx_id = req_str(parameters, "tx_id")?;
+        if tx_id.is_empty() {
+            return Err(bad("tx_id must not be empty"));
+        }
+        match phase.as_str() {
+            "prepare" => self.prepare_tick(&tx_id)?,
+            "commit" => self.commit_tick(&tx_id)?,
+            "abort" => self.abort_tick(&tx_id)?,
+            other => return Err(bad(&format!("unknown transaction phase {other:?} (expected prepare, commit, or abort)"))),
+        }
+        Ok((tx_id, phase))
+    }
+
     /// `decision.outcome` as data: `{provider_id, outcome_id, job_id?, subject_id?, outcome}`, delivered through
     /// `deliver_outcome`. Returns whether it was applied (false: a repeated outcome id).
-    fn outcome_from_parameters(
+    pub(crate) fn outcome_from_parameters(
         &mut self,
         parameters: &Value,
         correlation_id: Option<String>,
@@ -1119,20 +1413,202 @@ impl DecisionRuntime {
         Ok(())
     }
 
-    /// Notifies the scheduler of an event; queued jobs with a matching `JobTrigger::Event` become due immediately.
+    /// Notifies the scheduler of an event; queued jobs with a matching `JobTrigger::Event` become due immediately,
+    /// and completed/interrupted jobs with matching `JobTrigger::Event` queue reevaluation under the scope's current
+    /// active lease holder at its current epoch (ORACLE §6.2, §11.2; OR-R02.T3).
     pub fn notify_event(&mut self, event_type: &str, subject_id: Option<&str>, current_tick: Tick) -> Vec<String> {
-        let mut triggered = Vec::new();
-        for q in &mut self.queue {
-            if subject_id.map_or(true, |s| q.context.subject_id == s)
-                && q.triggers.iter().any(|t| matches!(t, JobTrigger::Event { event_type: et } if et == event_type))
-            {
-                if q.due_tick > current_tick {
-                    q.due_tick = current_tick;
-                }
-                triggered.push(q.context.job_id.clone());
-            }
-        }
+        let (mut triggered, reevals, _) = self.deliver_event_traced(event_type, subject_id, None, current_tick, None, None, None, &[]);
+        triggered.extend(reevals);
         triggered
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn deliver_event_traced(
+        &mut self,
+        event_type: &str,
+        subject_id: Option<&str>,
+        scope_filter: Option<&str>,
+        current_tick: Tick,
+        event_id: Option<&str>,
+        event_payload: Option<&Value>,
+        correlation_id: Option<String>,
+        extra_causes: &[String],
+    ) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let mut triggered = Vec::new();
+        let mut reevaluation_jobs = Vec::new();
+        let mut skipped_revoked = Vec::new();
+        let mut woken_scopes: BTreeSet<(String, String)> = BTreeSet::new();
+
+        // 1. Wake matching queued jobs (cancelling any whose scope lease is revoked).
+        let drained = std::mem::take(&mut self.queue);
+        let mut kept = Vec::with_capacity(drained.len());
+        for mut q in drained {
+            let matches_event = subject_id.map_or(true, |s| q.context.subject_id == s)
+                && scope_filter.map_or(true, |sc| q.context.stage.as_str() == sc)
+                && q.triggers.iter().any(|t| matches!(t, JobTrigger::Event { event_type: et } if et == event_type));
+            if !matches_event {
+                kept.push(q);
+                continue;
+            }
+            let scope_key = (q.context.subject_id.clone(), q.context.stage.as_str().to_string());
+            if let Some(lease) = self.leases.get(&scope_key) {
+                if !lease.active {
+                    self.traces.push(DecisionTrace {
+                        job_id: q.context.job_id.clone(),
+                        subject_id: q.context.subject_id.clone(),
+                        provider_id: q.provider_id.clone(),
+                        context_hash: q.context.context_hash(),
+                        result_id: String::new(),
+                        status: JobStatus::Cancelled,
+                        reason_code: "REVOKED_EPOCH".into(),
+                        work_used: BTreeMap::new(),
+                        tick: current_tick,
+                        observer_scope: effective_observer_scope(&q.context),
+                        correlation_id: correlation_id.clone().or(q.correlation_id),
+                        cause_event_ids: {
+                            let mut c = q.cause_event_ids;
+                            merge_causes(&mut c, extra_causes);
+                            c
+                        },
+                    });
+                    skipped_revoked.push(q.context.job_id);
+                    woken_scopes.insert(scope_key);
+                    continue;
+                }
+            }
+            if q.due_tick > current_tick {
+                q.due_tick = current_tick;
+            }
+            let mut payload_map = match q.context.payload {
+                Value::Map(m) => m,
+                other => {
+                    let mut m = BTreeMap::new();
+                    m.insert("previous_payload".into(), other);
+                    m
+                }
+            };
+            payload_map.insert("triggered_by_event".into(), event_type.into());
+            if let Some(eid) = event_id {
+                payload_map.insert("event_id".into(), eid.into());
+            }
+            if let Some(ep) = event_payload {
+                payload_map.insert("event_payload".into(), ep.clone());
+            }
+            q.context.payload = Value::Map(payload_map);
+            if let Some(c) = &correlation_id {
+                q.correlation_id = Some(c.clone());
+            }
+            merge_causes(&mut q.cause_event_ids, extra_causes);
+            triggered.push(q.context.job_id.clone());
+            woken_scopes.insert(scope_key);
+            kept.push(q);
+        }
+        self.queue = kept;
+
+        // 2. For (subject_id, stage) scopes not already woken in the queue, check recorded jobs carrying a matching
+        // JobTrigger::Event and queue reevaluation under the scope's current active lease holder at its current epoch
+        // (skipping and journaling REVOKED_EPOCH if the lease is revoked with no holder).
+        let mut latest_by_scope: BTreeMap<(String, String), (String, DecisionContext, i64, Vec<JobTrigger>, Option<String>)> = BTreeMap::new();
+        for j in self.jobs.values() {
+            // Skip jobs explicitly cancelled by the consumer (not lease-transfer revocations).
+            if j.cancelled && j.reason_code.as_deref() != Some("REVOKED_EPOCH") {
+                continue;
+            }
+            if !subject_id.map_or(true, |s| j.context.subject_id == s) {
+                continue;
+            }
+            if !scope_filter.map_or(true, |sc| j.context.stage.as_str() == sc) {
+                continue;
+            }
+            if !j.triggers.iter().any(|t| matches!(t, JobTrigger::Event { event_type: et } if et == event_type)) {
+                continue;
+            }
+            let scope_key = (j.context.subject_id.clone(), j.context.stage.as_str().to_string());
+            if woken_scopes.contains(&scope_key) {
+                continue;
+            }
+            latest_by_scope.insert(
+                scope_key,
+                (j.provider_id.clone(), j.context.clone(), j.priority, j.triggers.clone(), j.correlation_id.clone()),
+            );
+        }
+
+        for (scope_key, (orig_prov, orig_ctx, priority, triggers, orig_corr)) in latest_by_scope {
+            let mut reeval_causes = Vec::new();
+            if let Some(prev_ev) = self.latest_event_id_for_job(&orig_ctx.job_id) {
+                reeval_causes.push(prev_ev);
+            }
+            merge_causes(&mut reeval_causes, extra_causes);
+            let reeval_corr = correlation_id.clone().or(orig_corr);
+
+            let (prov_id, epoch) = match self.leases.get(&scope_key) {
+                Some(lease) if lease.active => (lease.provider_id.clone(), lease.epoch),
+                Some(_) => {
+                    self.traces.push(DecisionTrace {
+                        job_id: orig_ctx.job_id.clone(),
+                        subject_id: orig_ctx.subject_id.clone(),
+                        provider_id: orig_prov,
+                        context_hash: orig_ctx.context_hash(),
+                        result_id: String::new(),
+                        status: JobStatus::Cancelled,
+                        reason_code: "REVOKED_EPOCH".into(),
+                        work_used: BTreeMap::new(),
+                        tick: current_tick,
+                        observer_scope: effective_observer_scope(&orig_ctx),
+                        correlation_id: reeval_corr,
+                        cause_event_ids: reeval_causes,
+                    });
+                    skipped_revoked.push(orig_ctx.job_id);
+                    continue;
+                }
+                None => (orig_prov, orig_ctx.decision_epoch),
+            };
+            if !self.providers.contains_key(&prov_id) {
+                continue;
+            }
+
+            let mut new_ctx = orig_ctx.clone();
+            new_ctx.job_id = self.next_job_id(&orig_ctx.job_id, "event");
+            new_ctx.logical_tick = current_tick;
+            new_ctx.decision_epoch = epoch;
+            for (sc, rev) in &mut new_ctx.frontier {
+                if let Some(live) = self.live_frontiers.get(sc) {
+                    *rev = live.clone();
+                }
+            }
+            let mut payload_map = match new_ctx.payload {
+                Value::Map(m) => m,
+                other => {
+                    let mut m = BTreeMap::new();
+                    m.insert("previous_payload".into(), other);
+                    m
+                }
+            };
+            payload_map.insert("triggered_by_event".into(), event_type.into());
+            payload_map.insert("previous_job_id".into(), orig_ctx.job_id.as_str().into());
+            if let Some(eid) = event_id {
+                payload_map.insert("event_id".into(), eid.into());
+            }
+            if let Some(ep) = event_payload {
+                payload_map.insert("event_payload".into(), ep.clone());
+            }
+            new_ctx.payload = Value::Map(payload_map);
+
+            let new_job_id = new_ctx.job_id.clone();
+            self.queue.push(ScheduledJob {
+                provider_id: prov_id,
+                context: new_ctx,
+                priority,
+                due_tick: current_tick,
+                enqueued_tick: current_tick,
+                triggers,
+                correlation_id: reeval_corr,
+                cause_event_ids: reeval_causes,
+            });
+            reevaluation_jobs.push(new_job_id);
+        }
+
+        (triggered, reevaluation_jobs, skipped_revoked)
     }
 
     /// Cancels obsolete, stale-context, or deadline-expired jobs in the queue and runs up to `max_jobs`
@@ -1292,33 +1768,55 @@ impl DecisionRuntime {
     // ---------------------------------------------------------------- same-tick provisional transactions (spec 20, D-27, D-28)
 
     pub fn prepare_tick(&mut self, tx_id: &str) -> Result<()> {
+        if let Some((cur, _, _, _)) = &self.active_tx {
+            if cur == tx_id {
+                return Ok(());
+            }
+            return Err(NexusError::new(
+                ErrorCode::InvalidTransition,
+                format!("transaction {cur} is already active; cannot prepare {tx_id}"),
+            ));
+        }
         for reg in self.providers.values_mut() {
             reg.provider.prepare(tx_id)?;
         }
-        self.active_tx = Some((tx_id.into(), self.jobs.clone(), self.accepted_result_ids.clone()));
+        self.active_tx = Some((tx_id.into(), self.jobs.clone(), self.accepted_result_ids.clone(), self.queue.clone()));
         Ok(())
     }
 
     pub fn commit_tick(&mut self, tx_id: &str) -> Result<()> {
-        if let Some((cur, _, _)) = &self.active_tx {
-            if cur == tx_id {
-                for reg in self.providers.values_mut() {
-                    reg.provider.commit(tx_id)?;
-                }
-                self.active_tx = None;
+        if let Some((cur, _, _, _)) = &self.active_tx {
+            if cur != tx_id {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("active transaction is {cur}, not {tx_id}"),
+                ));
             }
+            for reg in self.providers.values_mut() {
+                reg.provider.commit(tx_id)?;
+            }
+            self.active_tx = None;
         }
         Ok(())
     }
 
     pub fn abort_tick(&mut self, tx_id: &str) -> Result<()> {
-        if let Some((cur, saved_jobs, saved_ids)) = self.active_tx.take() {
+        if let Some((cur, _, _, _)) = &self.active_tx {
+            if cur != tx_id {
+                return Err(NexusError::new(
+                    ErrorCode::InvalidTransition,
+                    format!("active transaction is {cur}, not {tx_id}"),
+                ));
+            }
+        }
+        if let Some((cur, saved_jobs, saved_ids, saved_queue)) = self.active_tx.take() {
             if cur == tx_id {
                 for reg in self.providers.values_mut() {
                     reg.provider.abort(tx_id)?;
                 }
                 self.jobs = saved_jobs;
                 self.accepted_result_ids = saved_ids;
+                self.queue = saved_queue;
             }
         }
         Ok(())
@@ -1373,14 +1871,13 @@ impl DecisionRuntime {
                 ])
             })
             .collect();
-        let strs = |set: &BTreeSet<String>| Value::List(set.iter().map(|s| s.as_str().into()).collect());
         let body = Value::map([
             ("version", CHECKPOINT_VERSION.into()),
             ("seed", (self.seed as i64).into()),
             ("provider_states", Value::Map(prov_states)),
             ("leases", Value::List(leases_val)),
             ("jobs", Value::List(jobs_val)),
-            ("accepted_result_ids", strs(&self.accepted_result_ids)),
+            ("accepted_result_ids", Value::Map(self.accepted_result_ids.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
             ("applied_outcomes", Value::Map(self.applied_outcomes.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
             ("confirmed_outcomes", Value::List(self.confirmed_outcomes.iter().map(ConfirmedOutcome::to_value).collect())),
             ("queue", Value::List(self.queue.iter().map(ScheduledJob::to_value).collect())),
@@ -1425,7 +1922,7 @@ impl DecisionRuntime {
             ));
         }
         let list = |k: &str| -> &[Value] { body.get(k).and_then(Value::as_list).unwrap_or(&[]) };
-        let str_set = |k: &str| -> BTreeSet<String> { list(k).iter().filter_map(|x| x.as_str().map(str::to_string)).collect() };
+
         let seed = req_int(body, "seed")? as u64;
         let mut leases = BTreeMap::new();
         for lv in list("leases") {
@@ -1505,29 +2002,6 @@ impl DecisionRuntime {
                 .unwrap_or(0),
         };
 
-        // Each provider's own state is exported first; if a provider refuses its checkpoint state, the providers
-        // already restored are given back what they exported, so a provider that refuses its state leaves every
-        // provider, and the runtime, as they were. The providers are restored in place (a provider may hold handles
-        // that a copy would not carry, as the C callback provider does).
-        if let Some(ps) = body.get("provider_states").and_then(Value::as_map) {
-            let mut restored: Vec<(String, Value)> = Vec::new();
-            for (id, st) in ps {
-                let Some(reg) = self.providers.get_mut(id) else { continue };
-                let backup = reg.provider.export_state();
-                if let Err(e) = reg.provider.restore_state(st) {
-                    for (done, previous) in restored.into_iter().rev() {
-                        if let Some(r) = self.providers.get_mut(&done) {
-                            r.provider.restore_state(&previous)?;
-                        }
-                    }
-                    return Err(e);
-                }
-                restored.push((id.clone(), backup));
-            }
-        }
-        self.seed = seed;
-        self.leases = leases;
-        self.jobs = jobs;
         let applied_outcomes = match body.get("applied_outcomes") {
             None | Some(Value::Null) => BTreeMap::new(),
             Some(Value::Map(m)) => {
@@ -1565,7 +2039,59 @@ impl DecisionRuntime {
             }
             Some(_) => return Err(bad("applied_outcomes must be a map or legacy list")),
         };
-        self.accepted_result_ids = str_set("accepted_result_ids");
+        let accepted_result_ids = match body.get("accepted_result_ids") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(Value::Map(m)) => {
+                let mut out = BTreeMap::new();
+                for (k, v) in m {
+                    let h = v.as_str().ok_or_else(|| bad("accepted_result_ids map values must be hash strings"))?;
+                    out.insert(k.clone(), h.to_string());
+                }
+                out
+            }
+            Some(Value::List(l)) => {
+                // Explicit v1/v2 checkpoint migration from list of IDs.
+                let mut out = BTreeMap::new();
+                for item in l {
+                    if let Some(id) = item.as_str() {
+                        let hash = jobs
+                            .values()
+                            .filter_map(|j| j.result.as_ref())
+                            .find(|r| r.result_id == id)
+                            .map(|r| json::hash(&r.to_value()))
+                            .unwrap_or_default();
+                        out.insert(id.to_string(), hash);
+                    }
+                }
+                out
+            }
+            Some(_) => return Err(bad("accepted_result_ids must be a map or legacy list")),
+        };
+
+        // Each provider's own state is exported first; if a provider refuses its checkpoint state, the providers
+        // already restored are given back what they exported, so a provider that refuses its state leaves every
+        // provider, and the runtime, as they were. The providers are restored in place (a provider may hold handles
+        // that a copy would not carry, as the C callback provider does).
+        if let Some(ps) = body.get("provider_states").and_then(Value::as_map) {
+            let mut restored: Vec<(String, Value)> = Vec::new();
+            for (id, st) in ps {
+                let Some(reg) = self.providers.get_mut(id) else { continue };
+                let backup = reg.provider.export_state();
+                if let Err(e) = reg.provider.restore_state(st) {
+                    for (done, previous) in restored.into_iter().rev() {
+                        if let Some(r) = self.providers.get_mut(&done) {
+                            r.provider.restore_state(&previous)?;
+                        }
+                    }
+                    return Err(e);
+                }
+                restored.push((id.clone(), backup));
+            }
+        }
+        self.seed = seed;
+        self.leases = leases;
+        self.jobs = jobs;
+        self.accepted_result_ids = accepted_result_ids;
         self.applied_outcomes = applied_outcomes;
         self.confirmed_outcomes = confirmed_outcomes;
         self.queue = queue;
@@ -1795,9 +2321,31 @@ impl DecisionTrace {
 
 impl nexus::Provider for DecisionRuntime {
     fn describe(&self) -> nexus::ServiceDescriptor {
+        use crate::protocol::messages;
         let mut d = nexus::ServiceDescriptor::new("oracle:runtime", "oracle", env!("CARGO_PKG_VERSION"));
         // Deciding for a subject is the shared family `agent.decisions`, partitioned per subject (NEXUS §7, AUTH-005).
         d.authority_scopes = vec![nexus::ownership::family::DECISIONS.into()];
+        let mut schemas: BTreeSet<String> = [
+            messages::DESCRIBE,
+            messages::CONFIGURE,
+            messages::BEGIN,
+            messages::ADVANCE,
+            messages::RESULT,
+            messages::OUTCOME,
+            messages::EVENT,
+            messages::LEASE,
+            messages::FRONTIER,
+            messages::TRANSACTION,
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        for reg in self.providers.values() {
+            let desc = reg.provider.descriptor();
+            schemas.extend(desc.context_schemas);
+            schemas.extend(desc.result_schemas);
+        }
+        d.schemas = schemas.into_iter().collect();
         d.capabilities = [
             nexus::cap::STATE_QUERY,
             nexus::cap::HISTORY_READ,
@@ -2104,7 +2652,24 @@ impl nexus::Provider for DecisionRuntime {
             let causes = intent.causation_refs()?;
             let params = intent.domain_parameters();
             match intent.action_type.as_str() {
-                messages::BEGIN => self.begin_from_parameters(&params, corr, causes).map(|job_id| {
+                messages::DESCRIBE => self.describe_from_parameters(&params).map(|providers| {
+                    r.status = nexus::Status::Completed;
+                    r.message = format!("{} provider(s)", providers.len());
+                    r.details = Value::map([("oracle", Value::map([("providers", Value::List(providers))]))]);
+                }),
+                messages::CONFIGURE => self.configure_from_parameters(&params).map(|(provider_id, lc)| {
+                    r.status = nexus::Status::Completed;
+                    r.message = format!("provider {provider_id} configured");
+                    r.details = Value::map([(
+                        "oracle",
+                        Value::map([
+                            ("provider_id", provider_id.as_str().into()),
+                            ("configured", Value::Bool(true)),
+                            ("lifecycle", lc.as_str().into()),
+                        ]),
+                    )]);
+                }),
+                messages::BEGIN => self.begin_from_parameters(&params, intent.execution_epoch, corr, causes).map(|job_id| {
                     r.status = nexus::Status::Accepted;
                     r.message = format!("job {job_id} began");
                     r.external_task_id = Some(job_id);
@@ -2114,14 +2679,88 @@ impl nexus::Provider for DecisionRuntime {
                     r.message = format!("{} result(s)", results.len());
                     r.details = Value::map([("oracle", Value::map([("results", Value::List(results.iter().map(DecisionResult::to_value).collect()))]))]);
                 }),
+                messages::RESULT => self.result_from_parameters(&params, intent.execution_epoch, corr, &causes).map(|(accepted, res)| {
+                    r.status = nexus::Status::Completed;
+                    r.message = if accepted { format!("result {} accepted", res.result_id) } else { format!("result {} already accepted", res.result_id) };
+                    r.details = Value::map([(
+                        "oracle",
+                        Value::map([
+                            ("accepted", Value::Bool(accepted)),
+                            ("job_id", res.job_id.as_str().into()),
+                            ("result_id", res.result_id.as_str().into()),
+                            ("job_status", res.status.as_str().into()),
+                        ]),
+                    )]);
+                }),
                 messages::OUTCOME => self.outcome_from_parameters(&params, corr, &causes).map(|applied| {
                     r.status = nexus::Status::Completed;
                     r.message = if applied { "outcome applied".into() } else { "outcome already applied".into() };
                     r.details = Value::map([("oracle", Value::map([("applied", Value::Bool(applied))]))]);
                 }),
+                messages::EVENT => self.event_from_parameters(&params, intent.effective_tick, intent.execution_epoch, corr, &causes).map(|(triggered, reevals, skipped)| {
+                    r.status = nexus::Status::Completed;
+                    r.message = format!("{} triggered, {} reevaluation(s)", triggered.len(), reevals.len());
+                    r.details = Value::map([(
+                        "oracle",
+                        Value::map([
+                            ("triggered_jobs", Value::List(triggered.into_iter().map(Value::from).collect())),
+                            ("reevaluation_jobs", Value::List(reevals.into_iter().map(Value::from).collect())),
+                            ("skipped_revoked", Value::List(skipped.into_iter().map(Value::from).collect())),
+                        ]),
+                    )]);
+                }),
+                messages::LEASE => self.lease_from_parameters(&params, intent.execution_epoch).map(|lease| {
+                    r.status = nexus::Status::Completed;
+                    r.message = format!("lease ({}, {}) epoch {}", lease.subject_id, lease.scope, lease.epoch);
+                    r.details = Value::map([(
+                        "oracle",
+                        Value::map([(
+                            "lease",
+                            Value::map([
+                                ("subject_id", lease.subject_id.as_str().into()),
+                                ("scope", lease.scope.as_str().into()),
+                                ("provider_id", lease.provider_id.as_str().into()),
+                                ("epoch", Value::Int(lease.epoch as i64)),
+                                ("active", Value::Bool(lease.active)),
+                            ]),
+                        )]),
+                    )]);
+                }),
+                messages::FRONTIER => self.frontier_from_parameters(&params).map(|(scope, revision)| {
+                    r.status = nexus::Status::Completed;
+                    r.message = format!("frontier {scope}={revision}");
+                    r.details = Value::map([(
+                        "oracle",
+                        Value::map([("scope", scope.as_str().into()), ("revision", revision.as_str().into())]),
+                    )]);
+                }),
+                messages::TRANSACTION => self.transaction_from_parameters(&params).map(|(tx_id, phase)| {
+                    r.status = nexus::Status::Completed;
+                    r.message = format!("transaction {tx_id} {phase}");
+                    r.details = Value::map([(
+                        "oracle",
+                        Value::map([("tx_id", tx_id.as_str().into()), ("phase", phase.as_str().into())]),
+                    )]);
+                }),
+                messages::CANCEL => Err(NexusError::new(
+                    ErrorCode::Unsupported,
+                    "use nexus::Provider::cancel(operation_id, reason) for decision.cancel",
+                )),
+                messages::STATUS => Err(NexusError::new(
+                    ErrorCode::Unsupported,
+                    "use nexus::Provider::status(operation_id) for decision.status",
+                )),
+                messages::CHECKPOINT => Err(NexusError::new(
+                    ErrorCode::Unsupported,
+                    "use nexus::contract::Checkpoint for decision.checkpoint",
+                )),
+                messages::QUERY | messages::QUERY_RESULT => Err(NexusError::new(
+                    ErrorCode::Unsupported,
+                    "bound query tokens (decision.query / decision.query_result) are not supported",
+                )),
                 other => Err(NexusError::new(
                     ErrorCode::Unsupported,
-                    format!("oracle takes {}, {} and {}; not {other}", messages::BEGIN, messages::ADVANCE, messages::OUTCOME),
+                    format!("oracle runtime does not support submit action {other:?}"),
                 )),
             }
         })();

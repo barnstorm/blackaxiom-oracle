@@ -784,3 +784,177 @@ fn nx_r01_t3_decision_journal_retains_correlation_and_cause_event_ids() {
     let r_bad_cause = rt.submit(&bad_cause).unwrap();
     assert_eq!((r_bad_cause.status, r_bad_cause.code), (Status::Rejected, Some(ErrorCode::InvalidSchema)));
 }
+
+/// OR-R02.T3: "An event trigger reaches the scheduler through an approved public path, and reevaluation uses the
+/// current lease holder." (ORACLE §6.2, §11.2, §18; NEXUS §8, §9, §10).
+/// Driven strictly through `nexus::Provider::submit`, `status`, `query_at`, and `read_events`:
+/// - `decision.event` wakes a queued event-triggered job ahead of its `due_tick`, passing event payload and causal
+///   references into the job and its decision journal event;
+/// - after `decision.lease` transfers the scope to `host:new` (epoch 2), a subsequent `decision.event` queues
+///   reevaluation for `host:new` at epoch 2 rather than `host:old`;
+/// - after `decision.lease` revokes the scope with no holder, `decision.event` queues nothing and records
+///   `decision.cancelled` / `REVOKED_EPOCH`;
+/// - invalid schemas, stale `execution_epoch`, identical duplicates, and conflicting duplicates obey the contract.
+#[test]
+fn or_r02_t3_event_trigger_delivery_and_post_lease_transfer_reevaluation_through_provider_contract() {
+    let mut rt = DecisionRuntime::new(83);
+    let make_alert_provider = |id: &'static str| {
+        HostCallbackProvider::new(id, &[DecisionStage::ActionSelection], move |ctx, _| {
+            let ev = ctx.payload.get("triggered_by_event").and_then(Value::as_str).unwrap_or("none");
+            let sev = ctx.payload.get("event_payload").and_then(|p| p.get("severity")).and_then(Value::as_str).unwrap_or("none");
+            Ok(DecisionResult::completed(
+                ctx,
+                &format!("res:{id}:{}", ctx.job_id),
+                ResultKind::ActionProposal,
+                Value::map([("decided_by", id.into()), ("event", ev.into()), ("severity", sev.into())]),
+            ))
+        })
+        .unwrap()
+    };
+    rt.register_provider(Box::new(make_alert_provider("host:old"))).unwrap();
+    rt.register_provider(Box::new(make_alert_provider("host:new"))).unwrap();
+
+    // 1. Grant lease to host:old (epoch 1) through the public contract.
+    let g = rt
+        .submit(&intent(
+            "op:lease:grant",
+            messages::LEASE,
+            Value::map([("op", "grant".into()), ("subject_id", "agent.1".into()), ("scope", "action_selection".into()), ("provider_id", "host:old".into())]),
+        ))
+        .unwrap();
+    assert_eq!(g.status, Status::Completed, "{g:?}");
+    assert_eq!(oracle(&g, "lease").and_then(|l| l.get("epoch")), Some(&Value::Int(1)));
+
+    // 2. Schedule an event-triggered job due far in the future (tick 100).
+    let ctx = DecisionContext::new("job:ev:live", "agent.1", DecisionStage::ActionSelection, 1, 1);
+    let ev_triggers = Value::List(vec![Value::map([("event", "alarm.raised".into())])]);
+    let b = rt
+        .submit(&intent(
+            "op:ev:begin",
+            messages::BEGIN,
+            Value::map([
+                ("provider_id", "host:old".into()),
+                ("context", ctx.to_value()),
+                ("triggers", ev_triggers),
+                ("due_tick", Value::Int(100)),
+            ]),
+        ))
+        .unwrap();
+    assert_eq!(b.status, Status::Accepted, "{b:?}");
+    assert_eq!(rt.status("op:ev:begin").unwrap().status, Status::Queued);
+    assert!(advance(&mut rt, "op:ev:adv:5", 5).is_empty(), "not due before event");
+
+    // 3. Deliver `decision.event` through Provider::submit with correlation & causal ref.
+    let ev1 = intent(
+        "op:ev:notify:1",
+        messages::EVENT,
+        Value::map([
+            ("event_type", "alarm.raised".into()),
+            ("subject_id", "agent.1".into()),
+            ("tick", Value::Int(6)),
+            ("event_id", "world:ev:alarm:1".into()),
+            ("payload", Value::map([("severity", "high".into())])),
+        ]),
+    )
+    .with_correlation("corr:alarm:1");
+    let r_ev1 = rt.submit(&ev1).unwrap();
+    assert_eq!(r_ev1.status, Status::Completed, "{r_ev1:?}");
+    assert_eq!(oracle(&r_ev1, "triggered_jobs"), Some(&Value::List(vec!["job:ev:live".into()])));
+
+    // Idempotent duplicate delivery returns same receipt without re-triggering; conflicting payload fails DuplicateConflict.
+    assert_eq!(rt.submit(&ev1).unwrap(), r_ev1);
+    let mut ev1_conflict = ev1.clone();
+    ev1_conflict.parameters = Value::map([("event_type", "other.event".into()), ("tick", Value::Int(6))]);
+    assert_eq!(rt.submit(&ev1_conflict).unwrap_err().code, ErrorCode::DuplicateConflict);
+
+    // Job runs immediately at tick 6 under host:old and retains causal ref + correlation + event payload.
+    let ran = advance(&mut rt, "op:ev:adv:6", 6);
+    assert_eq!(ran.len(), 1);
+    assert_eq!(ran[0].get("job_id"), Some(&Value::from("job:ev:live")));
+    assert_eq!(ran[0].get("proposal").and_then(|p| p.get("decided_by")), Some(&Value::from("host:old")));
+    assert_eq!(ran[0].get("proposal").and_then(|p| p.get("event")), Some(&Value::from("alarm.raised")));
+    assert_eq!(ran[0].get("proposal").and_then(|p| p.get("severity")), Some(&Value::from("high")));
+
+    let page = rt.read_events(nexus::journal::DECISION, 0, None, &EventFilter::any(), &Observer::unrestricted("host"), 100).unwrap();
+    let ev_rec = page.events.iter().find(|e| e.payload.get("job_id") == Some(&Value::from("job:ev:live"))).unwrap();
+    assert_eq!(ev_rec.tick, 6);
+    assert_eq!(ev_rec.correlation_id.as_deref(), Some("corr:alarm:1"));
+    assert!(ev_rec.cause_event_ids.contains(&"world:ev:alarm:1".to_string()), "{:?}", ev_rec.cause_event_ids);
+
+    // 4. Transfer lease to host:new (epoch 2), then deliver the same event again -> reevaluation MUST route to host:new at epoch 2.
+    let tr = rt
+        .submit(&intent(
+            "op:lease:transfer",
+            messages::LEASE,
+            Value::map([("op", "transfer".into()), ("subject_id", "agent.1".into()), ("scope", "action_selection".into()), ("provider_id", "host:new".into())]),
+        ))
+        .unwrap();
+    assert_eq!(tr.status, Status::Completed, "{tr:?}");
+    assert_eq!(oracle(&tr, "lease").and_then(|l| l.get("epoch")), Some(&Value::Int(2)));
+
+    let ev2 = intent(
+        "op:ev:notify:2",
+        messages::EVENT,
+        Value::map([
+            ("event_type", "alarm.raised".into()),
+            ("subject_id", "agent.1".into()),
+            ("tick", Value::Int(10)),
+            ("event_id", "world:ev:alarm:2".into()),
+            ("payload", Value::map([("severity", "critical".into())])),
+        ]),
+    )
+    .with_correlation("corr:alarm:2");
+    let r_ev2 = rt.submit(&ev2).unwrap();
+    assert_eq!(r_ev2.status, Status::Completed, "{r_ev2:?}");
+    let reeval_jobs = oracle(&r_ev2, "reevaluation_jobs").and_then(Value::as_list).unwrap();
+    assert_eq!(reeval_jobs.len(), 1, "event after lease transfer must queue reevaluation: {r_ev2:?}");
+
+    let ran2 = advance(&mut rt, "op:ev:adv:10", 10);
+    assert_eq!(ran2.len(), 1);
+    assert_eq!(ran2[0].get("decision_epoch"), Some(&Value::Int(2)));
+    assert_eq!(ran2[0].get("proposal").and_then(|p| p.get("decided_by")), Some(&Value::from("host:new")));
+    assert_eq!(ran2[0].get("proposal").and_then(|p| p.get("severity")), Some(&Value::from("critical")));
+
+    // 5. Stale execution_epoch on decision.event is refused NotAuthorised.
+    let mut stale_ev = intent(
+        "op:ev:stale_epoch",
+        messages::EVENT,
+        Value::map([("event_type", "alarm.raised".into()), ("subject_id", "agent.1".into()), ("scope", "action_selection".into()), ("tick", Value::Int(11))]),
+    );
+    stale_ev.execution_epoch = Some(1);
+    let r_stale = rt.submit(&stale_ev).unwrap();
+    assert_eq!((r_stale.status, r_stale.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+
+    // 6. Revoke lease (no active holder) -> decision.event queues nothing and records REVOKED_EPOCH.
+    let rev = rt
+        .submit(&intent(
+            "op:lease:revoke",
+            messages::LEASE,
+            Value::map([("op", "revoke".into()), ("subject_id", "agent.1".into()), ("scope", "action_selection".into())]),
+        ))
+        .unwrap();
+    assert_eq!(rev.status, Status::Completed, "{rev:?}");
+    let r_ev3 = rt
+        .submit(&intent(
+            "op:ev:notify:3",
+            messages::EVENT,
+            Value::map([("event_type", "alarm.raised".into()), ("subject_id", "agent.1".into()), ("tick", Value::Int(12))]),
+        ))
+        .unwrap();
+    assert_eq!(r_ev3.status, Status::Completed, "{r_ev3:?}");
+    assert_eq!(queue_depth(&rt), 0, "revoked lease must not queue reevaluation");
+    assert!(!oracle(&r_ev3, "skipped_revoked").and_then(Value::as_list).unwrap().is_empty());
+    let page_rev = rt.read_events(nexus::journal::DECISION, 0, None, &EventFilter::of_type("decision.cancelled"), &Observer::unrestricted("host"), 100).unwrap();
+    assert!(page_rev.events.iter().any(|e| e.payload.get("reason_code") == Some(&Value::from("REVOKED_EPOCH"))));
+
+    // 7. Invalid event schemas rejected with InvalidSchema.
+    for (op, params) in [
+        ("op:ev:bad:missing", Value::map([("tick", Value::Int(13))])),
+        ("op:ev:bad:empty", Value::map([("event_type", "".into()), ("tick", Value::Int(13))])),
+        ("op:ev:bad:tick", Value::map([("event_type", "alarm.raised".into()), ("tick", "now".into())])),
+        ("op:ev:bad:subj", Value::map([("event_type", "alarm.raised".into()), ("subject_id", Value::Int(7))])),
+    ] {
+        let r = rt.submit(&intent(op, messages::EVENT, params)).unwrap();
+        assert_eq!((r.status, r.code), (Status::Rejected, Some(ErrorCode::InvalidSchema)), "{op}: {r:?}");
+    }
+}

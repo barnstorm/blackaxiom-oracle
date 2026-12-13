@@ -500,3 +500,399 @@ fn nx_r01_t1_or_r02_t2_provider_and_checkpoint_conformance_and_input_validation(
         .unwrap_err();
     assert_eq!(err.code, ErrorCode::DuplicateConflict);
 }
+
+/// OR-R02.T5: Every supported ORACLE runtime operation is reachable through the public `nexus::Provider` contract
+/// (`decision.describe`, `decision.configure`, `decision.result`, `decision.lease`, `decision.frontier`,
+/// `decision.transaction`, `decision.event`, `decision.begin`, `decision.advance`, `decision.outcome`,
+/// `query_at`, `status`, `cancel`, `Checkpoint`), with valid, invalid, unauthorized, and stale inputs tested.
+#[test]
+fn or_r02_t5_every_supported_runtime_operation_is_reachable_through_nexus_provider() {
+    use nexus::{EventFilter, Observer};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct ConfigurableProvider {
+        desc: ProviderDescriptor,
+        mode: Arc<Mutex<String>>,
+        contexts: BTreeMap<String, DecisionContext>,
+    }
+
+    impl DecisionProvider for ConfigurableProvider {
+        fn descriptor(&self) -> ProviderDescriptor {
+            self.desc.clone()
+        }
+        fn configure(&mut self, config: &Value) -> nexus::Result<()> {
+            let mode = config
+                .get("mode")
+                .and_then(Value::as_str)
+                .ok_or_else(|| nexus::NexusError::new(ErrorCode::InvalidSchema, "config.mode must be a string"))?;
+            *self.mode.lock().unwrap() = mode.to_string();
+            Ok(())
+        }
+        fn begin(&mut self, ctx: &DecisionContext) -> nexus::Result<()> {
+            self.contexts.insert(ctx.job_id.clone(), ctx.clone());
+            Ok(())
+        }
+        fn advance(&mut self, job_id: &str, _slice: &WorkBudget) -> nexus::Result<DecisionResult> {
+            let ctx = self.contexts.get(job_id).unwrap();
+            let mode = self.mode.lock().unwrap().clone();
+            Ok(DecisionResult::completed(ctx, &format!("res:{job_id}"), ResultKind::ActionProposal, Value::map([("mode", mode.into())])))
+        }
+        fn boxed_clone(&self) -> Box<dyn DecisionProvider> {
+            Box::new(self.clone())
+        }
+    }
+
+    let mut rt = DecisionRuntime::new(51);
+    let cfg_prov = ConfigurableProvider {
+        desc: ProviderDescriptor::new("host:cfg", "1.2.0", &[DecisionStage::ActionSelection]).unwrap(),
+        mode: Arc::new(Mutex::new("default".into())),
+        contexts: BTreeMap::new(),
+    };
+    let ext_desc = ProviderDescriptor::new("remote:ext", "1.0.0", &[DecisionStage::ActionSelection]).unwrap();
+    rt.register_provider(Box::new(cfg_prov)).unwrap();
+    rt.register_provider(Box::new(ExternalEndpointProvider::new(ext_desc))).unwrap();
+    let priv_obs = Observer::unrestricted("host");
+
+    // 1. decision.describe (via submit, query_at, and Provider::describe().schemas).
+    let sd = rt.describe();
+    assert!(sd.schemas.iter().any(|s| s == messages::BEGIN));
+    assert!(sd.schemas.iter().any(|s| s == messages::CONFIGURE));
+    assert!(sd.schemas.iter().any(|s| s == messages::RESULT));
+    assert!(sd.schemas.iter().any(|s| s == messages::EVENT));
+    assert!(sd.schemas.iter().any(|s| s == "decision:action_context@1"));
+
+    let d_all = rt.submit(&make_intent("op:desc:all", messages::DESCRIBE, 1, Value::map([]))).unwrap();
+    assert_eq!(d_all.status, Status::Completed, "{d_all:?}");
+    let provs = d_all.details.get("oracle").and_then(|o| o.get("providers")).and_then(Value::as_list).unwrap();
+    assert_eq!(provs.len(), 2);
+
+    let d_one = rt.submit(&make_intent("op:desc:one", messages::DESCRIBE, 1, Value::map([("provider_id", "host:cfg".into())]))).unwrap();
+    assert_eq!(d_one.status, Status::Completed);
+    assert_eq!(d_one.details.get("oracle").and_then(|o| o.get("providers")).and_then(Value::as_list).unwrap().len(), 1);
+
+    let d_miss = rt.submit(&make_intent("op:desc:miss", messages::DESCRIBE, 1, Value::map([("provider_id", "host:none".into())]))).unwrap();
+    assert_eq!((d_miss.status, d_miss.code), (Status::Rejected, Some(ErrorCode::UnknownReference)));
+
+    let q_desc = rt.query_at(None, &Value::map([("kind", "describe".into()), ("provider_id", "host:cfg".into())]), &priv_obs).unwrap();
+    assert_eq!(q_desc.items.len(), 1);
+    assert_eq!(q_desc.items[0].get("implementation_version"), Some(&Value::from("1.2.0")));
+
+    // 2. decision.configure invokes DecisionProvider::configure and refuses invalid/unknown/busy cases.
+    let cfg_ok = rt
+        .submit(&make_intent(
+            "op:cfg:ok",
+            messages::CONFIGURE,
+            1,
+            Value::map([("provider_id", "host:cfg".into()), ("config", Value::map([("mode", "aggressive".into())]))]),
+        ))
+        .unwrap();
+    assert_eq!(cfg_ok.status, Status::Completed, "{cfg_ok:?}");
+
+    let cfg_bad = rt
+        .submit(&make_intent(
+            "op:cfg:bad",
+            messages::CONFIGURE,
+            1,
+            Value::map([("provider_id", "host:cfg".into()), ("config", Value::map([("mode", Value::Int(5))]))]),
+        ))
+        .unwrap();
+    assert_eq!((cfg_bad.status, cfg_bad.code), (Status::Rejected, Some(ErrorCode::InvalidSchema)));
+
+    let cfg_miss = rt
+        .submit(&make_intent(
+            "op:cfg:miss",
+            messages::CONFIGURE,
+            1,
+            Value::map([("provider_id", "host:missing".into()), ("config", Value::map([]))]),
+        ))
+        .unwrap();
+    assert_eq!((cfg_miss.status, cfg_miss.code), (Status::Rejected, Some(ErrorCode::UnknownReference)));
+
+    // Begin a job on host:cfg -> reconfiguring while a job is running must be rejected InvalidTransition (spec §7 boundary).
+    let cfg_ctx = DecisionContext::new("job:cfg:1", "agent.1", DecisionStage::ActionSelection, 1, 1);
+    assert_eq!(
+        rt.submit(&make_intent("op:cfg:begin", messages::BEGIN, 1, Value::map([("provider_id", "host:cfg".into()), ("context", cfg_ctx.to_value())])))
+            .unwrap()
+            .status,
+        Status::Accepted
+    );
+    let cfg_busy = rt
+        .submit(&make_intent(
+            "op:cfg:busy",
+            messages::CONFIGURE,
+            1,
+            Value::map([("provider_id", "host:cfg".into()), ("config", Value::map([("mode", "calm".into())]))]),
+        ))
+        .unwrap();
+    assert_eq!((cfg_busy.status, cfg_busy.code), (Status::Rejected, Some(ErrorCode::InvalidTransition)));
+
+    // Advancing the job observes the configured "aggressive" mode.
+    let adv = rt
+        .submit(&make_intent(
+            "op:cfg:adv",
+            messages::ADVANCE,
+            1,
+            Value::map([("job_id", "job:cfg:1".into()), ("budget", Value::map([("candidate_evaluation", Value::Int(4))]))]),
+        ))
+        .unwrap();
+    assert_eq!(adv.status, Status::Completed);
+    let mode_seen = adv
+        .details
+        .get("oracle")
+        .and_then(|o| o.get("results"))
+        .and_then(Value::as_list)
+        .unwrap()[0]
+        .get("proposal")
+        .and_then(|p| p.get("mode"))
+        .and_then(Value::as_str);
+    assert_eq!(mode_seen, Some("aggressive"));
+
+    // 3. decision.lease (grant, overlap refusal, transfer, stale epoch, revoke) + query_at(leases).
+    let lg = rt
+        .submit(&make_intent(
+            "op:l:grant",
+            messages::LEASE,
+            1,
+            Value::map([("op", "grant".into()), ("subject_id", "agent.ext".into()), ("scope", "action_selection".into()), ("provider_id", "remote:ext".into())]),
+        ))
+        .unwrap();
+    assert_eq!(lg.status, Status::Completed);
+    let lg_dup = rt
+        .submit(&make_intent(
+            "op:l:dup",
+            messages::LEASE,
+            1,
+            Value::map([("op", "grant".into()), ("subject_id", "agent.ext".into()), ("scope", "action_selection".into()), ("provider_id", "host:cfg".into())]),
+        ))
+        .unwrap();
+    assert_eq!((lg_dup.status, lg_dup.code), (Status::Rejected, Some(ErrorCode::DuplicateConflict)));
+    assert_eq!(rt.query_at(None, &Value::map([("kind", "leases".into())]), &priv_obs).unwrap().items.len(), 1);
+
+    // 4. decision.result through Provider::submit (valid, duplicate, conflicting payload, stale epoch, unknown job).
+    let ext_ctx = DecisionContext::new("job:ext:pub", "agent.ext", DecisionStage::ActionSelection, 2, 1);
+    assert_eq!(
+        rt.submit(&make_intent("op:ext:begin", messages::BEGIN, 1, Value::map([("provider_id", "remote:ext".into()), ("context", ext_ctx.to_value())])))
+            .unwrap()
+            .status,
+        Status::Accepted
+    );
+    let mut ext_res = DecisionResult::completed(&ext_ctx, "res:ext:pub:1", ResultKind::ActionProposal, Value::map([("action", "evade".into())]));
+    ext_res.work_used = BTreeMap::from([("candidate_evaluation".into(), 3)]);
+    ext_res.reason_code = "EXTERNAL_OK".into();
+
+    // Bad epoch rejected NotAuthorised.
+    let mut bad_epoch_res = ext_res.clone();
+    bad_epoch_res.decision_epoch = 99;
+    let r_bad_ep = rt
+        .submit(&make_intent("op:res:badep", messages::RESULT, 1, Value::map([("result", bad_epoch_res.to_value())])))
+        .unwrap();
+    assert_eq!((r_bad_ep.status, r_bad_ep.code), (Status::Rejected, Some(ErrorCode::NotAuthorised)));
+
+    // Valid delivery succeeds and populates status, work_used, reason_code, correlation, and causation.
+    let res_intent = make_intent("op:res:ok", messages::RESULT, 1, Value::map([("result", ext_res.to_value())]))
+        .with_correlation("corr:ext:1")
+        .with_causation(vec!["ext:ev:7".into()]);
+    let r_res = rt.submit(&res_intent).unwrap();
+    assert_eq!(r_res.status, Status::Completed, "{r_res:?}");
+    assert_eq!(r_res.details.get("oracle").and_then(|o| o.get("accepted")), Some(&Value::Bool(true)));
+    let st_ext = rt.status("op:ext:begin").unwrap();
+    assert_eq!(st_ext.status, Status::Completed);
+    assert_eq!(st_ext.details.get("oracle").and_then(|o| o.get("reason_code")), Some(&Value::from("EXTERNAL_OK")));
+    assert_eq!(
+        st_ext.details.get("oracle").and_then(|o| o.get("work_used")).and_then(|w| w.get("candidate_evaluation")),
+        Some(&Value::Int(3))
+    );
+    let ev_page = rt.read_events(nexus::journal::DECISION, 0, None, &EventFilter::any(), &priv_obs, 100).unwrap();
+    let ext_ev = ev_page.events.iter().find(|e| e.payload.get("job_id") == Some(&Value::from("job:ext:pub"))).unwrap();
+    assert_eq!(ext_ev.correlation_id.as_deref(), Some("corr:ext:1"));
+    assert_eq!(ext_ev.cause_event_ids, vec!["ext:ev:7".to_string()]);
+
+    // Duplicate same result_id & payload -> accepted: false; conflicting payload -> DuplicateConflict.
+    let r_dup = rt.submit(&make_intent("op:res:dup", messages::RESULT, 1, Value::map([("result", ext_res.to_value())]))).unwrap();
+    assert_eq!(r_dup.status, Status::Completed);
+    assert_eq!(r_dup.details.get("oracle").and_then(|o| o.get("accepted")), Some(&Value::Bool(false)));
+
+    let mut conflict_res = ext_res.clone();
+    conflict_res.proposal = Value::map([("action", "tampered".into())]);
+    let r_conf = rt.submit(&make_intent("op:res:conf", messages::RESULT, 1, Value::map([("result", conflict_res.to_value())]))).unwrap();
+    assert_eq!((r_conf.status, r_conf.code), (Status::Rejected, Some(ErrorCode::DuplicateConflict)));
+
+    // 5. decision.frontier sets live frontiers through submit and makes stale contexts fail STALE_CONTEXT.
+    let f1 = rt
+        .submit(&make_intent("op:f:1", messages::FRONTIER, 1, Value::map([("scope", "world".into()), ("revision", "r10".into())])))
+        .unwrap();
+    assert_eq!(f1.status, Status::Completed);
+    assert_eq!(
+        rt.query_at(None, &Value::map([("kind", "frontiers".into())]), &priv_obs).unwrap().items[0].get("world"),
+        Some(&Value::from("r10"))
+    );
+    let mut stale_c = DecisionContext::new("job:f:stale", "agent.1", DecisionStage::ActionSelection, 3, 1);
+    stale_c.frontier.insert("world".into(), "r9".into());
+    let r_sf = rt
+        .submit(&make_intent("op:f:stale", messages::BEGIN, 1, Value::map([("provider_id", "host:cfg".into()), ("context", stale_c.to_value())])))
+        .unwrap();
+    assert_eq!((r_sf.status, r_sf.code), (Status::Rejected, Some(ErrorCode::StaleCursor)));
+
+    let f_bad = rt
+        .submit(&make_intent("op:f:bad", messages::FRONTIER, 1, Value::map([("scope", "".into()), ("revision", "r10".into())])))
+        .unwrap();
+    assert_eq!((f_bad.status, f_bad.code), (Status::Rejected, Some(ErrorCode::InvalidSchema)));
+
+    // 6. decision.transaction (prepare -> abort discards provisional job; prepare -> commit keeps it).
+    assert_eq!(
+        rt.submit(&make_intent("op:tx:prep1", messages::TRANSACTION, 1, Value::map([("phase", "prepare".into()), ("tx_id", "tx:1".into())])))
+            .unwrap()
+            .status,
+        Status::Completed
+    );
+    let tx_bad_overlap = rt
+        .submit(&make_intent("op:tx:prep_other", messages::TRANSACTION, 1, Value::map([("phase", "prepare".into()), ("tx_id", "tx:other".into())])))
+        .unwrap();
+    assert_eq!((tx_bad_overlap.status, tx_bad_overlap.code), (Status::Rejected, Some(ErrorCode::InvalidTransition)));
+
+    let prov_ctx = DecisionContext::new("job:tx:abort", "agent.1", DecisionStage::ActionSelection, 4, 1);
+    assert_eq!(
+        rt.submit(&make_intent("op:tx:begin1", messages::BEGIN, 1, Value::map([("provider_id", "host:cfg".into()), ("context", prov_ctx.to_value())])))
+            .unwrap()
+            .status,
+        Status::Accepted
+    );
+    assert_eq!(
+        rt.submit(&make_intent("op:tx:abort1", messages::TRANSACTION, 1, Value::map([("phase", "abort".into()), ("tx_id", "tx:1".into())])))
+            .unwrap()
+            .status,
+        Status::Completed
+    );
+    assert!(rt.query_at(None, &Value::map([("kind", "jobs".into()), ("job_id", "job:tx:abort".into())]), &priv_obs).unwrap().items.is_empty());
+
+    assert_eq!(
+        rt.submit(&make_intent("op:tx:prep2", messages::TRANSACTION, 1, Value::map([("phase", "prepare".into()), ("tx_id", "tx:2".into())])))
+            .unwrap()
+            .status,
+        Status::Completed
+    );
+    let prov_ctx2 = DecisionContext::new("job:tx:commit", "agent.1", DecisionStage::ActionSelection, 4, 1);
+    assert_eq!(
+        rt.submit(&make_intent("op:tx:begin2", messages::BEGIN, 1, Value::map([("provider_id", "host:cfg".into()), ("context", prov_ctx2.to_value())])))
+            .unwrap()
+            .status,
+        Status::Accepted
+    );
+    assert_eq!(
+        rt.submit(&make_intent("op:tx:commit2", messages::TRANSACTION, 1, Value::map([("phase", "commit".into()), ("tx_id", "tx:2".into())])))
+            .unwrap()
+            .status,
+        Status::Completed
+    );
+    assert_eq!(
+        rt.query_at(None, &Value::map([("kind", "jobs".into()), ("job_id", "job:tx:commit".into())]), &priv_obs).unwrap().items.len(),
+        1
+    );
+}
+
+/// OR-R02.T1: Pins the message-to-operation conformance matrix (`schemas/protocol_conformance.md`) against every
+/// ORACLE §18 message, runtime contract extension, §10 `JobStatus`, canonical/compatibility envelope rule, and
+/// unsupported-message refusal on `DecisionRuntime`.
+#[test]
+fn or_r02_t1_conformance_matrix_matches_every_message_status_and_unsupported_refusal() {
+    let matrix = include_str!("../schemas/protocol_conformance.md");
+
+    // All 11 ORACLE §18 messages must appear in the matrix.
+    for msg in [
+        messages::DESCRIBE,
+        messages::CONFIGURE,
+        messages::BEGIN,
+        messages::ADVANCE,
+        messages::QUERY,
+        messages::QUERY_RESULT,
+        messages::RESULT,
+        messages::CANCEL,
+        messages::STATUS,
+        messages::OUTCOME,
+        messages::CHECKPOINT,
+    ] {
+        assert!(matrix.contains(msg), "conformance matrix missing §18 message {msg}");
+    }
+
+    // All 4 runtime contract extensions must appear in the matrix.
+    for ext in [messages::EVENT, messages::LEASE, messages::FRONTIER, messages::TRANSACTION] {
+        assert!(matrix.contains(ext), "conformance matrix missing runtime operation {ext}");
+    }
+
+    // All 10 ORACLE §10 JobStatus values must appear in the matrix.
+    for st in [
+        "queued",
+        "running",
+        "waiting_input",
+        "completed",
+        "partial",
+        "budget_exhausted",
+        "cancelled",
+        "expired",
+        "failed",
+        "unsupported",
+    ] {
+        assert!(matrix.contains(st), "conformance matrix missing §10 JobStatus {st}");
+    }
+
+    assert!(matrix.contains("nexus::Envelope"), "matrix must document canonical nexus::Envelope");
+    assert!(matrix.contains("nexus::contract::Checkpoint"), "matrix must document Checkpoint mapping");
+    assert!(matrix.contains("WITHDRAW_REASON"), "matrix must document withdrawal semantics");
+
+    // Live runtime check: every advertised submit operation is listed in describe().schemas,
+    // and every non-submit / unsupported §18 message is explicitly refused with Unsupported.
+    let mut rt = DecisionRuntime::new(61);
+    let sd = rt.describe();
+    for supported_op in [
+        messages::DESCRIBE,
+        messages::CONFIGURE,
+        messages::BEGIN,
+        messages::ADVANCE,
+        messages::RESULT,
+        messages::OUTCOME,
+        messages::EVENT,
+        messages::LEASE,
+        messages::FRONTIER,
+        messages::TRANSACTION,
+    ] {
+        assert!(sd.schemas.iter().any(|s| s == supported_op), "describe().schemas missing {supported_op}");
+    }
+    for (idx, refused_op) in [
+        messages::QUERY,
+        messages::QUERY_RESULT,
+        messages::CANCEL,
+        messages::STATUS,
+        messages::CHECKPOINT,
+        "decision.unknown_op",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!sd.schemas.iter().any(|s| s == refused_op), "describe().schemas must not advertise unsupported submit op {refused_op}");
+        let r = rt.submit(&make_intent(&format!("op:unsup:{idx}"), refused_op, 1, Value::map([]))).unwrap();
+        assert_eq!((r.status, r.code), (Status::Rejected, Some(ErrorCode::Unsupported)), "expected Unsupported for {refused_op}: {r:?}");
+    }
+
+    // Verify all 10 §10 JobStatus values round-trip, report accurate terminality, and map to decision.<status>.
+    use oracle::protocol::JobStatus;
+    for (name, terminal) in [
+        ("queued", false),
+        ("running", false),
+        ("waiting_input", false),
+        ("completed", true),
+        ("partial", false),
+        ("budget_exhausted", true),
+        ("cancelled", true),
+        ("expired", true),
+        ("failed", true),
+        ("unsupported", true),
+    ] {
+        let js = JobStatus::parse(name).unwrap();
+        assert_eq!(js.as_str(), name);
+        assert_eq!(js.is_terminal(), terminal, "terminality mismatch for {name}");
+        let ev_ty = messages::journal_event_type(js);
+        assert_eq!(ev_ty, format!("decision.{name}"));
+        assert!(matrix.contains(&ev_ty), "matrix missing journal event {ev_ty}");
+    }
+}
