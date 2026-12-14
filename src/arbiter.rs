@@ -2,7 +2,7 @@
 //! multi-objective policies, and interruption rules (spec 13, D-18, D-19).
 
 use crate::protocol::{DecisionResult, JobStatus};
-use nexus::Tick;
+use nexus::{Tick, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Multi-objective ranking policy (spec 13).
@@ -60,6 +60,17 @@ impl ProposalClaim {
 pub struct RejectedProposal {
     pub result_id: String,
     pub reason_code: String,
+    /// The selected proposals this one is incompatible with (spec 13, OR-03.T2: "The result identifies incompatible
+    /// claims"): the holder of its control scope (`SCOPE_CONFLICT`), the holder of its exclusive group
+    /// (`EXCLUSIVE_GROUP_CONFLICT`), or the selected proposals that took a resource it was short of
+    /// (`RESOURCE_BUDGET_EXCEEDED`), sorted. Empty for a rejection that is not a conflict between proposals.
+    pub conflicts_with: Vec<String>,
+}
+
+impl RejectedProposal {
+    pub fn new(result_id: String, reason_code: &str) -> Self {
+        RejectedProposal { result_id, reason_code: reason_code.into(), conflicts_with: Vec::new() }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -83,6 +94,11 @@ pub struct Arbiter {
     pub available_resources: BTreeMap<String, i64>,
     pub active_commitments: BTreeMap<String, ActiveCommitment>,
     pub objective_weights: Vec<i64>,
+    /// The consumer policy for partial plans (spec 10: "Only dispatch a partial plan when the consumer policy
+    /// explicitly permits its executable prefix"). False by default: a `partial` result is rejected
+    /// `PARTIAL_NOT_PERMITTED`. When true, a partial result is eligible only if its proposal names a nonempty
+    /// `executable_prefix`; otherwise it is rejected `NO_EXECUTABLE_PREFIX`.
+    pub permit_partial_prefix: bool,
 }
 
 impl Arbiter {
@@ -97,26 +113,38 @@ impl Arbiter {
         // Steps 1 & 2: filter invalid, expired, non-actionable, hard-constraint failures, and uninterruptible commitments.
         for c in claims {
             if !matches!(c.result.status, JobStatus::Completed | JobStatus::Partial) {
-                outcome.rejected.push(RejectedProposal { result_id: c.result.result_id, reason_code: "INVALID_STATUS".into() });
+                outcome.rejected.push(RejectedProposal::new(c.result.result_id, "INVALID_STATUS"));
                 continue;
             }
+            if c.result.status == JobStatus::Partial {
+                // Spec 10: "Only dispatch a partial plan when the consumer policy explicitly permits its executable prefix".
+                if !self.permit_partial_prefix {
+                    outcome.rejected.push(RejectedProposal::new(c.result.result_id, "PARTIAL_NOT_PERMITTED"));
+                    continue;
+                }
+                let has_prefix = c.result.proposal.get("executable_prefix").and_then(Value::as_list).is_some_and(|steps| !steps.is_empty());
+                if !has_prefix {
+                    outcome.rejected.push(RejectedProposal::new(c.result.result_id, "NO_EXECUTABLE_PREFIX"));
+                    continue;
+                }
+            }
             if c.result.valid_until_tick.map_or(false, |vt| tick > vt) {
-                outcome.rejected.push(RejectedProposal { result_id: c.result.result_id, reason_code: "EXPIRED".into() });
+                outcome.rejected.push(RejectedProposal::new(c.result.result_id, "EXPIRED"));
                 continue;
             }
             if !c.hard_constraints_ok {
                 // Hard constraints never become score penalties (D-18).
-                outcome.rejected.push(RejectedProposal { result_id: c.result.result_id, reason_code: "HARD_CONSTRAINT_FAILED".into() });
+                outcome.rejected.push(RejectedProposal::new(c.result.result_id, "HARD_CONSTRAINT_FAILED"));
                 continue;
             }
             if let Some(active) = self.active_commitments.get(&c.control_scope) {
                 match active.policy {
                     InterruptionPolicy::Uninterruptible => {
-                        outcome.rejected.push(RejectedProposal { result_id: c.result.result_id, reason_code: "UNINTERRUPTIBLE_COMMITMENT".into() });
+                        outcome.rejected.push(RejectedProposal::new(c.result.result_id, "UNINTERRUPTIBLE_COMMITMENT"));
                         continue;
                     }
                     InterruptionPolicy::SafePointOnly if !active.safe_point_acknowledged => {
-                        outcome.rejected.push(RejectedProposal { result_id: c.result.result_id, reason_code: "AWAITING_SAFE_POINT".into() });
+                        outcome.rejected.push(RejectedProposal::new(c.result.result_id, "AWAITING_SAFE_POINT"));
                         continue;
                     }
                     _ => {}
@@ -129,33 +157,48 @@ impl Arbiter {
         eligible.sort_by(|a, b| self.compare_claims(b, a));
 
         // Steps 3, 6 & 7: select compatible set respecting control scope, exclusive groups, and resource budget.
-        let mut used_scopes: BTreeSet<String> = BTreeSet::new();
-        let mut used_groups: BTreeSet<String> = BTreeSet::new();
+        let mut used_scopes: BTreeMap<String, String> = BTreeMap::new();
+        let mut used_groups: BTreeMap<String, String> = BTreeMap::new();
         let mut remaining = self.available_resources.clone();
+        let mut takers: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
         for c in eligible {
-            if used_scopes.contains(&c.control_scope) {
-                outcome.rejected.push(RejectedProposal { result_id: c.result.result_id, reason_code: "SCOPE_CONFLICT".into() });
+            if let Some(holder) = used_scopes.get(&c.control_scope) {
+                let mut r = RejectedProposal::new(c.result.result_id, "SCOPE_CONFLICT");
+                r.conflicts_with = vec![holder.clone()];
+                outcome.rejected.push(r);
                 continue;
             }
-            if let Some(g) = &c.exclusive_group {
-                if used_groups.contains(g) {
-                    outcome.rejected.push(RejectedProposal { result_id: c.result.result_id, reason_code: "EXCLUSIVE_GROUP_CONFLICT".into() });
-                    continue;
-                }
-            }
-            if !remaining.is_empty() && c.resource_needs.iter().any(|(r, need)| remaining.get(r).copied().unwrap_or(0) < *need) {
-                outcome.rejected.push(RejectedProposal { result_id: c.result.result_id, reason_code: "RESOURCE_BUDGET_EXCEEDED".into() });
+            if let Some(holder) = c.exclusive_group.as_ref().and_then(|g| used_groups.get(g)) {
+                let mut r = RejectedProposal::new(c.result.result_id, "EXCLUSIVE_GROUP_CONFLICT");
+                r.conflicts_with = vec![holder.clone()];
+                outcome.rejected.push(r);
                 continue;
             }
-            for (r, need) in &c.resource_needs {
-                if let Some(avail) = remaining.get_mut(r) {
+            let short: Vec<&String> = c
+                .resource_needs
+                .iter()
+                .filter(|(res, need)| remaining.get(*res).copied().unwrap_or(0) < **need)
+                .map(|(res, _)| res)
+                .collect();
+            if !remaining.is_empty() && !short.is_empty() {
+                let mut r = RejectedProposal::new(c.result.result_id, "RESOURCE_BUDGET_EXCEEDED");
+                let holders: BTreeSet<String> = short.iter().filter_map(|res| takers.get(*res)).flatten().cloned().collect();
+                r.conflicts_with = holders.into_iter().collect();
+                outcome.rejected.push(r);
+                continue;
+            }
+            for (res, need) in &c.resource_needs {
+                if let Some(avail) = remaining.get_mut(res) {
                     *avail -= need;
+                    if *need > 0 {
+                        takers.entry(res.clone()).or_default().insert(c.result.result_id.clone());
+                    }
                 }
             }
-            used_scopes.insert(c.control_scope);
+            used_scopes.insert(c.control_scope, c.result.result_id.clone());
             if let Some(g) = c.exclusive_group {
-                used_groups.insert(g);
+                used_groups.insert(g, c.result.result_id.clone());
             }
             outcome.selected.push(c.result);
         }

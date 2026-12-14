@@ -1,6 +1,12 @@
-//! ORACLE acceptance test suite covering verification requirements D-01 through D-35.
+//! ORACLE acceptance test suite covering in-crate verification requirements D-01..D-03, D-06..D-10, D-13..D-28,
+//! D-32 (C slice), and D-33..D-35. C ABI lifecycle/C11 client tests live in `tests/c_abi.rs`; NEXUS provider
+//! conformance tests live in `tests/protocol_conformance.rs`; cross-engine tests (D-29..D-31) live in
+//! `blackaxiom-host` and `blackaxiom-settlement`; dynamic plugin loading (D-04), separate-process remote transport
+//! (D-05), bound query tokens (D-11), and bindings beyond C (D-32 non-C) are deferred/unsupported (see README.md).
 
-use nexus::{json, ErrorCode, NexusError, Result, Value};
+#![cfg(feature = "algorithms")]
+
+use nexus::{json, ErrorCode, NexusError, Value};
 use oracle::abi::*;
 use oracle::algorithms::*;
 use oracle::arbiter::{ActiveCommitment, Arbiter, ArbitrationPolicy, InterruptionPolicy, ProposalClaim};
@@ -99,9 +105,9 @@ fn d03_d13_d14_d22_d23_algorithms_direct_and_resumable() {
 
     // 2. Resumable GOAP: sliced search == unsliced search (D-14) + budget exhaustion vs proven infeasibility (D-23)
     let actions = vec![
-        GoapAction { id: "get_axe".into(), cost: 1, preconditions: GoapState::new(), effects: GoapState::from([("has_axe".into(), true.into())]) },
-        GoapAction { id: "chop_wood".into(), cost: 2, preconditions: GoapState::from([("has_axe".into(), true.into())]), effects: GoapState::from([("has_wood".into(), true.into())]) },
-        GoapAction { id: "build_fire".into(), cost: 1, preconditions: GoapState::from([("has_wood".into(), true.into())]), effects: GoapState::from([("warm".into(), true.into())]) },
+        GoapAction::exact("get_axe", 1, GoapState::new(), GoapState::from([("has_axe".into(), true.into())])),
+        GoapAction::exact("chop_wood", 2, GoapState::from([("has_axe".into(), true.into())]), GoapState::from([("has_wood".into(), true.into())])),
+        GoapAction::exact("build_fire", 1, GoapState::from([("has_wood".into(), true.into())]), GoapState::from([("warm".into(), true.into())])),
     ];
     let init = GoapState::from([("has_axe".into(), false.into()), ("has_wood".into(), false.into()), ("warm".into(), false.into())]);
     let goal = GoapState::from([("warm".into(), true.into())]);
@@ -152,17 +158,17 @@ fn d03_d13_d14_d22_d23_algorithms_direct_and_resumable() {
     assert_eq!(tick_bt(&bt, &st, &mut act), BtStatus::Success);
     assert_eq!(act.as_deref(), Some("cover"));
 
-    // 5. CSP solver: feasible, proven infeasible, and budget exhausted
+    // 5. CSP solver: feasible and proven infeasible (budget exhausted: or02_or03.rs, or01_typed.rs)
     let csp = CspProblem {
         domains: BTreeMap::from([("a".into(), vec![1, 2, 3]), ("b".into(), vec![1, 2, 3])]),
         constraints: vec![Constraint::LessThan("a".into(), "b".into()), Constraint::NotEqual("a".into(), "b".into())],
     };
-    assert!(matches!(solve_csp(&csp, 100), CspOutcome::Feasible { .. }));
+    assert!(matches!(solve_csp(&csp, 100).unwrap(), CspOutcome::Feasible { .. }));
     let bad_csp = CspProblem {
         domains: BTreeMap::from([("a".into(), vec![5]), ("b".into(), vec![2])]),
         constraints: vec![Constraint::LessThan("a".into(), "b".into())],
     };
-    assert!(matches!(solve_csp(&bad_csp, 100), CspOutcome::ProvenInfeasible { .. }));
+    assert!(matches!(solve_csp(&bad_csp, 100).unwrap(), CspOutcome::ProvenInfeasible { .. }));
 }
 
 /// D-08, D-15, D-16, D-17, D-24, D-25, D-26, D-27, D-28, D-33, D-34:
@@ -314,90 +320,6 @@ fn d10_d20_d21_hypothetical_card_game_isolation_and_search() {
     assert_eq!(model.rng.draws, 0);
 }
 
-/// D-30: ORACLE integrates with EDICT's Phase-6 DecisionHook using observer-scoped state and EDICT's intent resolver.
-#[test]
-fn d30_edict_phase6_decision_hook_integration() {
-    #[derive(Clone)]
-    struct OracleEdictHook {
-        util: UtilityEvaluator,
-    }
-    impl edict::DecisionHook for OracleEdictHook {
-        fn collect(&mut self, view: &edict::state::State, tick: i64, budget: usize) -> Result<Vec<edict::AutonomousIntent>> {
-            if tick != 2 {
-                return Ok(vec![]);
-            }
-            let bal = view.accounts.get("acct:1").map_or(0, |a| a.balance("example:food"));
-            let cands = vec![
-                UtilityCandidate {
-                    id: "core:consume".into(),
-                    eligible: bal >= 2,
-                    factors: BTreeMap::from([("hunger".into(), 800)]),
-                    payload: Value::map([("account", s("acct:1")), ("resource", s("example:food")), ("quantity", 2.into())]),
-                },
-                UtilityCandidate {
-                    id: "core:produce".into(),
-                    eligible: true,
-                    factors: BTreeMap::from([("stock".into(), 300)]),
-                    payload: Value::map([("account", s("acct:1")), ("resource", s("example:food")), ("quantity", 1.into())]),
-                },
-            ];
-            let ranked = self.util.evaluate(&cands, budget as u64);
-            let Some((act, sc, params)) = ranked.ranked.into_iter().next() else { return Ok(vec![]) };
-            Ok(vec![edict::AutonomousIntent {
-                intent_id: format!("oracle:{tick}:person:1"),
-                actor_id: "person:1".into(),
-                action_id: act,
-                parameters: params,
-                priority: sc,
-                due_tick: tick,
-            }])
-        }
-        fn boxed_clone(&self) -> Box<dyn edict::DecisionHook> {
-            Box::new(self.clone())
-        }
-    }
-
-    let mut content = edict::Content::new();
-    content.add_resource("example:food").unwrap();
-    let mut world = edict::World::create(edict::WorldConfig::new("oracle_edict", 1), content).unwrap();
-    let mk = |id: &str, ty: &str, p: Value| nexus::Intent {
-        operation_id: id.into(),
-        issuer_id: "host:t".into(),
-        actor_ref: None,
-        action_type: ty.into(),
-        schema_version: 1,
-        effective_tick: None,
-        expected_revision: None,
-        execution_epoch: None,
-        parameters: p,
-    };
-    world.submit_command(&mk("c1", "core:create_individual", Value::map([("id", s("person:1")), ("display_name", s("P1"))]))).unwrap();
-    world.submit_command(&mk("c2", "core:create_account", Value::map([("id", s("acct:1")), ("owner", s("person:1"))]))).unwrap();
-    world.submit_command(&mk("c3", "core:produce", Value::map([("account", s("acct:1")), ("resource", s("example:food")), ("quantity", 5.into())]))).unwrap();
-    world.step().unwrap();
-
-    world.set_decision_hook(Box::new(OracleEdictHook { util: UtilityEvaluator::default() }));
-    world.step().unwrap();
-    assert_eq!(world.state().accounts["acct:1"].balance("example:food"), 3);
-    world.check_invariants().unwrap();
-
-    // NEXUS common protocol conformance on ORACLE
-    let mut rt = DecisionRuntime::new(1);
-    let intent = nexus::Intent {
-        operation_id: "oracle:op:1".into(),
-        issuer_id: "host:test".into(),
-        actor_ref: None,
-        action_type: "decision.begin".into(),
-        schema_version: 1,
-        effective_tick: None,
-        expected_revision: None,
-        execution_epoch: None,
-        parameters: Value::map([("k", 1.into())]),
-    };
-    nexus::conformance::check_submission_contract(&mut rt, &intent).unwrap();
-    nexus::conformance::check_stale_cursor(&rt).unwrap();
-    nexus::conformance::check_filtered_cursor(&rt, "restricted").unwrap();
-}
 
 /// D-04 & D-32: Native C ABI callback table registration, job lifecycle, buffer ownership, and checkpoint/restore.
 #[test]
@@ -465,7 +387,7 @@ fn d04_d32_native_c_abi_callback_table_and_buffers() {
         dec_buffer_free(cp);
 
         dec_release_job(rt, job);
-        drop(Box::from_raw(prov));
+        dec_release_provider(rt, prov);
         dec_destroy(rt);
     }
 }

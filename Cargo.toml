@@ -8,9 +8,17 @@ description = "ORACLE: engine-independent decision provider SDK, runtime, hypoth
 name = "oracle"
 crate-type = ["rlib", "cdylib"]
 
+[[bin]]
+name = "oracle"
+path = "src/bin/oracle.rs"
+required-features = ["algorithms"]
+
+[features]
+default = ["algorithms"]
+algorithms = []
+
 [dependencies]
 blackaxiom-nexus = { path = "../blackaxiom-nexus" }
 sha2 = "0.10"
 
 [dev-dependencies]
-blackaxiom-edict = { path = "../blackaxiom-edict" }
