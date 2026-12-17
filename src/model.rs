@@ -238,14 +238,14 @@ impl HypotheticalModel for CardGameModel {
 
     fn observe(&self, player: usize) -> Value {
         let mut m = BTreeMap::new();
-        m.insert("player".to_string(), (player as i64).into());
+        m.insert("player".into(), (player as i64).into());
         m.insert("my_hand".into(), Value::List(self.hands[player].iter().map(|c| Value::Int(*c)).collect()));
         // Opponent's cards are concealed — only count is visible (D-10).
         m.insert("opponent_hand_count".into(), (self.hands[1 - player].len() as i64).into());
         m.insert("scores".into(), Value::List(vec![self.scores[0].into(), self.scores[1].into()]));
         m.insert("table_card".into(), self.table_card.map_or(Value::Null, Value::Int));
         m.insert("turn".into(), (self.turn as i64).into());
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     fn evaluate(&self, perspective: usize) -> i64 {
@@ -826,33 +826,33 @@ impl HypotheticalModel for ProviderModel {
                 let idx = self.rng.below(pool.len() as u64) as usize;
                 let val = pool[idx].clone();
                 self.sampled_unknowns.insert(key.clone(), val.clone());
-                drawn.insert(key.label(), val);
+                drawn.insert(key.label().into(), val);
             }
         }
-        Ok(Value::map([("hypothetical", true.into()), ("sampled", Value::Map(drawn))]))
+        Ok(Value::map([("hypothetical", true.into()), ("sampled", Value::Map(drawn.into()))]))
     }
 
     fn observe(&self, _player: usize) -> Value {
-        let facts_map: BTreeMap<String, Value> = self
+        let facts_map: BTreeMap<nexus::Text, Value> = self
             .facts
             .iter()
             .filter_map(|(k, v)| match v.as_slice() {
-                [one] => Some((k.label(), one.clone())),
+                [one] => Some((k.label().into(), one.clone())),
                 _ => None,
             })
             .collect();
         // An address holding several facts, each value listed, in their own map so that no single fact's value (a
         // list) can be read as several facts.
-        let multi_map: BTreeMap<String, Value> = self
+        let multi_map: BTreeMap<nexus::Text, Value> = self
             .facts
             .iter()
             .filter(|(_, v)| v.len() > 1)
-            .map(|(k, v)| (k.label(), Value::List(v.clone())))
+            .map(|(k, v)| (k.label().into(), Value::List(v.clone())))
             .collect();
-        let unknowns_map: BTreeMap<String, Value> = self
+        let unknowns_map: BTreeMap<nexus::Text, Value> = self
             .sampled_unknowns
             .iter()
-            .map(|(k, v)| (k.label(), v.clone()))
+            .map(|(k, v)| (k.label().into(), v.clone()))
             .collect();
         Value::map([
             ("version", self.version.as_str().into()),
@@ -865,9 +865,9 @@ impl HypotheticalModel for ProviderModel {
                     ("tick", self.source_frontier.tick.into()),
                 ]),
             ),
-            ("facts", Value::Map(facts_map)),
-            ("multi_valued_facts", Value::Map(multi_map)),
-            ("hypothetical_unknowns", Value::Map(unknowns_map)),
+            ("facts", Value::Map(facts_map.into())),
+            ("multi_valued_facts", Value::Map(multi_map.into())),
+            ("hypothetical_unknowns", Value::Map(unknowns_map.into())),
             ("steps", (self.steps as i64).into()),
             ("released", self.released.into()),
         ])

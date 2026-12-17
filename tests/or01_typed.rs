@@ -162,7 +162,7 @@ fn a_plan_evaluates_a_relation_between_two_state_values() {
     let mut provider = GoapProvider::new("t:goap", vec![trade]).unwrap();
     let mut ctx = DecisionContext::new("job:relation", "agent:1", DecisionStage::Planning, 1, 1);
     ctx.payload = Value::map([
-        ("initial", Value::Map(stock(4, 2))),
+        ("initial", Value::Map(stock(4, 2).into())),
         ("goal", Value::List(vec![Condition::Compare("stone".into(), CompareOp::Greater, "wood".into()).to_value()])),
     ]);
     provider.begin(&ctx).unwrap();
@@ -208,7 +208,7 @@ fn an_unknown_value_is_false_and_an_add_to_it_needs_a_declared_default() {
     assert!(matches!(plan_goap(unknown.clone(), goal(), vec![gather()], 100).unwrap(), GoapOutcome::ProvenInfeasible { .. }));
     let mut provider = GoapProvider::new("t:goap", vec![gather()]).unwrap();
     let mut ctx = DecisionContext::new("job:unknown", "agent:1", DecisionStage::Planning, 1, 1);
-    ctx.payload = Value::map([("initial", Value::Map(unknown.clone())), ("goal", Value::List(goal().iter().map(Condition::to_value).collect()))]);
+    ctx.payload = Value::map([("initial", Value::Map(unknown.clone().into())), ("goal", Value::List(goal().iter().map(Condition::to_value).collect()))]);
     provider.begin(&ctx).unwrap();
     let res = provider.advance("job:unknown", &WorkBudget::single("node_expansion", 100)).unwrap();
     assert_eq!((res.status, res.kind, res.reason_code.as_str()), (JobStatus::Completed, ResultKind::NoDecision, "PROVEN_INFEASIBLE"));
@@ -232,7 +232,7 @@ fn an_unknown_value_is_false_and_an_add_to_it_needs_a_declared_default() {
     let mut provider = GoapProvider::new("t:goap", vec![]).unwrap();
     let mut ctx = DecisionContext::new("job:default", "agent:1", DecisionStage::Planning, 1, 1);
     ctx.payload = Value::map([
-        ("initial", Value::Map(unknown.clone())),
+        ("initial", Value::Map(unknown.clone().into())),
         ("goal", Value::List(goal().iter().map(Condition::to_value).collect())),
         ("actions", Value::List(vec![as_data])),
     ]);
@@ -340,7 +340,7 @@ fn a_type_mismatch_is_refused_when_the_action_is_defined() {
     // Through the provider: the context's initial state holds the Boolean, and the job does not begin.
     let mut provider = GoapProvider::new("t:goap", vec![uses[0].0.clone()]).unwrap();
     let mut ctx = DecisionContext::new("job:flag", "agent:1", DecisionStage::Planning, 1, 1);
-    ctx.payload = Value::map([("initial", Value::Map(flag_true.clone())), ("goal", Value::Map(GoapState::from([("done".into(), true.into())])))]);
+    ctx.payload = Value::map([("initial", Value::Map(flag_true.clone().into())), ("goal", Value::Map(GoapState::from([("done".into(), true.into())]).into()))]);
     assert_eq!(provider.begin(&ctx).unwrap_err().code, ErrorCode::InvalidSchema);
 
     // Controls: Booleans in the equality mode, and a Boolean assigned to a fact nothing reads as a number.

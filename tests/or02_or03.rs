@@ -136,14 +136,14 @@ fn one_fixture_evaluates_two_actions_and_reports_each_ones_outcome_distribution(
 fn the_same_seed_selects_the_same_action_and_the_search_changes_no_authoritative_state() {
     let model = CardGameModel::new(123, vec![2, 7, 10], vec![3, 6, 9], vec![1, 4, 5, 8]);
     let before = model.clone();
-    let hash_before = json::hash(&Value::Str(format!("{model:?}")));
+    let hash_before = json::hash(&Value::from(format!("{model:?}")));
     let rng_before = model.rng.clone();
     let own_hash = model.hash();
 
     let first = mcts_search(&model, 99, 60);
     assert!(first.best_action.is_some());
     assert_eq!(model, before);
-    assert_eq!(json::hash(&Value::Str(format!("{model:?}"))), hash_before);
+    assert_eq!(json::hash(&Value::from(format!("{model:?}"))), hash_before);
     assert_eq!(model.rng, rng_before);
     assert_eq!(model.rng.draws, 0);
 
@@ -151,14 +151,14 @@ fn the_same_seed_selects_the_same_action_and_the_search_changes_no_authoritative
     let second = mcts_search(&model, 99, 60);
     assert_eq!(first, second, "two searches under one seed disagree");
     assert_eq!(model, before);
-    assert_eq!(json::hash(&Value::Str(format!("{model:?}"))), hash_before);
+    assert_eq!(json::hash(&Value::from(format!("{model:?}"))), hash_before);
     assert_eq!(model.rng, rng_before);
     assert_eq!(model.rng.draws, 0);
 
     // The fingerprint is not blind: a model that did change hashes differently.
     let mut moved = before.clone();
     moved.apply(&2).unwrap();
-    assert_ne!(json::hash(&Value::Str(format!("{moved:?}"))), hash_before);
+    assert_ne!(json::hash(&Value::from(format!("{moved:?}"))), hash_before);
 }
 
 /// OR-03.T2 (spec 13: "Select a compatible set within its resource and dispatch budget"; "Record selected
@@ -264,7 +264,7 @@ fn an_infeasible_result_is_distinct_from_a_budget_exhausted_one() {
     let reachable = GoapState::from([("warm".into(), true.into())]);
     let job = |id: &str, goal: &GoapState, expansions: u64| {
         let mut ctx = DecisionContext::new(id, "agent:1", DecisionStage::Planning, 1, 1);
-        ctx.payload = Value::map([("initial", Value::Map(initial.clone())), ("goal", Value::Map(goal.clone()))]);
+        ctx.payload = Value::map([("initial", Value::Map(initial.clone().into())), ("goal", Value::Map(goal.clone().into()))]);
         ctx.budget = WorkBudget::single("node_expansion", expansions);
         ctx
     };
@@ -364,7 +364,7 @@ struct Problem {
 fn reference_min_cost(initial: &GoapState, goal: &GoapState, actions: &[GoapAction]) -> Option<i64> {
     let holds_goal = |s: &GoapState| goal.iter().all(|(k, v)| s.get(k) == Some(v));
     let applicable =
-        |a: &GoapAction, s: &GoapState| a.preconditions.iter().all(|c| matches!(c, Condition::Is(k, v) if s.get(k) == Some(v)));
+        |a: &GoapAction, s: &GoapState| a.preconditions.iter().all(|c| matches!(c, Condition::Is(k, v) if s.get(k.as_str()) == Some(v)));
     let mut best: BTreeMap<GoapState, i64> = BTreeMap::from([(initial.clone(), 0)]);
     let mut open: BTreeSet<(i64, GoapState)> = BTreeSet::from([(0, initial.clone())]);
     while let Some((cost, state)) = open.pop_first() {
@@ -381,7 +381,7 @@ fn reference_min_cost(initial: &GoapState, goal: &GoapState, actions: &[GoapActi
             let mut next = state.clone();
             for e in &action.effects {
                 if let Effect::Set(k, v) = e {
-                    next.insert(k.clone(), v.clone());
+                    next.insert(k.into(), v.clone());
                 }
             }
             let next_cost = cost + action.cost;
@@ -408,26 +408,26 @@ fn bounded_problem(rng: &mut BranchRng) -> Problem {
     let n_facts = if shaped { 4 + rng.below(3) } else { 3 + rng.below(4) } as usize;
     let facts: Vec<String> = (0..n_facts).map(|i| format!("f{i}")).collect();
     let flip = |rng: &mut BranchRng| Value::Bool(rng.below(2) == 1);
-    let initial: GoapState = facts.iter().map(|f| (f.clone(), flip(rng))).collect();
+    let initial: GoapState = facts.iter().map(|f| (f.into(), flip(rng))).collect();
     // A shuffled order of the facts, to pick distinct ones.
     let mut order: Vec<usize> = (0..n_facts).collect();
     for i in (1..order.len()).rev() {
         order.swap(i, rng.below((i + 1) as u64) as usize);
     }
     let n_goal = 1 + rng.below(3) as usize;
-    let goal: GoapState = order[..n_goal].iter().map(|&k| (facts[k].clone(), flip(rng))).collect();
+    let goal: GoapState = order[..n_goal].iter().map(|&k| (facts[k].as_str().into(), flip(rng))).collect();
 
     let n_random = if shaped { 1 + rng.below(3) } else { 2 + rng.below(5) } as usize;
     // (id, cost, preconditions, effects), the last two as the maps they are drawn as; converted to a GoapAction at the end.
     let mut actions: Vec<(String, i64, GoapState, GoapState)> = (0..n_random)
         .map(|i| {
             let n_pre = rng.below(3) as usize;
-            let preconditions: GoapState = order[..n_pre].iter().map(|&k| (facts[k].clone(), flip(rng))).collect();
+            let preconditions: GoapState = order[..n_pre].iter().map(|&k| (facts[k].as_str().into(), flip(rng))).collect();
             let n_eff = 1 + rng.below(3) as usize;
             let effects: GoapState = (0..n_eff)
                 .map(|e| {
                     let k = order[(n_pre + e) % n_facts];
-                    (facts[k].clone(), flip(rng))
+                    (facts[k].as_str().into(), flip(rng))
                 })
                 .collect();
             (format!("act{i}"), rng.below(4) as i64, preconditions, effects)
@@ -438,21 +438,21 @@ fn bounded_problem(rng: &mut BranchRng) -> Problem {
     if shaped {
         // A fact outside the goal, at the opposite of its initial value, is what the prepared action needs.
         let outside = &facts[order[n_goal]];
-        let needed = Value::Bool(initial[outside] == Value::Bool(false));
-        actions.push(("setup".into(), cost(rng), GoapState::new(), GoapState::from([(outside.clone(), needed.clone())])));
-        actions.push(("prepared".into(), cost(rng), GoapState::from([(outside.clone(), needed)]), goal.clone()));
+        let needed = Value::Bool(initial[outside.as_str()] == Value::Bool(false));
+        actions.push(("setup".into(), cost(rng), GoapState::new(), GoapState::from([(outside.into(), needed.clone())])));
+        actions.push(("prepared".into(), cost(rng), GoapState::from([(outside.into(), needed)]), goal.clone()));
         actions.push(("direct".into(), cost(rng), GoapState::new(), goal.clone()));
     } else {
         // One random action takes two or three of the goal facts at their goal values ...
         let wide = rng.below(n_random as u64) as usize;
         let n_hit = if n_goal == 1 { 1 } else { 2 + rng.below((n_goal - 1) as u64) as usize };
         for &k in &order[..n_hit] {
-            actions[wide].3.insert(facts[k].clone(), goal[&facts[k]].clone());
+            actions[wide].3.insert(facts[k].as_str().into(), goal[facts[k].as_str()].clone());
         }
         // ... and needs one fact outside the goal changed first, when there is one.
         if let Some(&k) = order.get(n_goal) {
-            let needed = Value::Bool(initial[&facts[k]] == Value::Bool(false));
-            actions[wide].2.insert(facts[k].clone(), needed);
+            let needed = Value::Bool(initial[facts[k].as_str()] == Value::Bool(false));
+            actions[wide].2.insert(facts[k].as_str().into(), needed);
         }
     }
     let actions = actions
@@ -486,10 +486,10 @@ fn compare(problem: &Problem, label: &str, disagreements: &mut Vec<String>, cove
             let mut legal = true;
             for id in plan {
                 let a = problem.actions.iter().find(|a| &a.id == id).unwrap();
-                legal &= a.preconditions.iter().all(|c| matches!(c, Condition::Is(k, v) if state.get(k) == Some(v)));
+                legal &= a.preconditions.iter().all(|c| matches!(c, Condition::Is(k, v) if state.get(k.as_str()) == Some(v)));
                 for e in &a.effects {
                     if let Effect::Set(k, v) = e {
-                        state.insert(k.clone(), v.clone());
+                        state.insert(k.into(), v.clone());
                     }
                 }
                 sum += a.cost;
@@ -500,7 +500,7 @@ fn compare(problem: &Problem, label: &str, disagreements: &mut Vec<String>, cove
                 coverage.zero_cost_in_plan += 1;
             }
             let meets = |a: &GoapAction| {
-                a.effects.iter().filter(|e| matches!(e, Effect::Set(k, v) if problem.goal.get(k) == Some(v))).count()
+                a.effects.iter().filter(|e| matches!(e, Effect::Set(k, v) if problem.goal.get(k.as_str()) == Some(v))).count()
             };
             if plan_actions.iter().any(|a| meets(a) >= 2) {
                 coverage.wide_in_plan += 1;
@@ -596,7 +596,7 @@ mod typed_reference {
 
     pub fn holds(c: &Condition, s: &GoapState) -> bool {
         match c {
-            Condition::Is(f, v) => s.get(f) == Some(v),
+            Condition::Is(f, v) => s.get(f.as_str()) == Some(v),
             Condition::AtLeast(f, k) => int(s, f).map_or(false, |n| n >= *k),
             Condition::AtMost(f, k) => int(s, f).map_or(false, |n| n <= *k),
             Condition::Compare(l, op, r) => match (int(s, l), int(s, r)) {
@@ -646,7 +646,7 @@ mod typed_reference {
         for e in &a.effects {
             match e {
                 Effect::Set(f, v) => {
-                    next.insert(f.clone(), v.clone());
+                    next.insert(f.into(), v.clone());
                 }
                 Effect::Add { fact, delta, min, max, default } => {
                     let base = int(&next, fact).or(*default)?;
@@ -657,7 +657,7 @@ mod typed_reference {
                     if let Some(hi) = max {
                         n = n.min(*hi);
                     }
-                    next.insert(fact.clone(), Value::Int(n));
+                    next.insert(fact.into(), Value::Int(n));
                 }
             }
         }
@@ -701,7 +701,7 @@ fn typed_problem(rng: &mut BranchRng) -> TypedProblem {
     let mut initial = GoapState::new();
     for f in facts {
         if rng.below(5) != 0 {
-            initial.insert(f.to_string(), Value::Int(rng.below(5) as i64));
+            initial.insert(f.into(), Value::Int(rng.below(5) as i64));
         }
     }
     let ops = [CompareOp::Less, CompareOp::LessOrEqual, CompareOp::Greater, CompareOp::GreaterOrEqual, CompareOp::Equal, CompareOp::NotEqual];
@@ -760,7 +760,7 @@ fn or01_t3_typed_goap_minimum_cost_against_reference_search() {
     let at_least_one = |f: &str| Condition::AtLeast(f.into(), 1);
     let raise = |f: &str| Effect::Add { fact: f.into(), delta: 1, min: Some(0), max: Some(1), default: None };
     let hand = TypedProblem {
-        initial: ["a", "b", "c", "ready"].iter().map(|f| (f.to_string(), Value::Int(0))).collect(),
+        initial: ["a", "b", "c", "ready"].iter().map(|f| (f.into(), Value::Int(0))).collect(),
         goal: vec![at_least_one("a"), at_least_one("b"), at_least_one("c")],
         actions: vec![
             GoapAction { id: "setup".into(), cost: 1, effects: vec![raise("ready")], ..Default::default() },
@@ -802,7 +802,7 @@ fn or01_t3_typed_goap_minimum_cost_against_reference_search() {
                     p.goal
                         .iter()
                         .filter(|c| !matches!(c, Condition::Compare(..)))
-                        .filter(|c| a.effects.iter().any(|e| matches!(e, Effect::Set(f, v) if typed_reference::holds(c, &GoapState::from([(f.clone(), v.clone())])))))
+                        .filter(|c| a.effects.iter().any(|e| matches!(e, Effect::Set(f, v) if typed_reference::holds(c, &GoapState::from([(f.into(), v.clone())])))))
                         .count()
                 };
                 if steps.iter().any(|a| meets(a) >= 2) {
@@ -815,7 +815,7 @@ fn or01_t3_typed_goap_minimum_cost_against_reference_search() {
                 let mut s = p.initial.clone();
                 let mut used_default = false;
                 for a in &steps {
-                    used_default |= a.effects.iter().any(|e| matches!(e, Effect::Add { fact, default: Some(_), .. } if !matches!(s.get(fact), Some(Value::Int(_)))));
+                    used_default |= a.effects.iter().any(|e| matches!(e, Effect::Add { fact, default: Some(_), .. } if !matches!(s.get(fact.as_str()), Some(Value::Int(_)))));
                     s = typed_reference::apply(a, &s).unwrap_or(s);
                 }
                 if used_default {

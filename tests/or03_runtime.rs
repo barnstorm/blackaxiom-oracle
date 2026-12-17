@@ -59,7 +59,7 @@ fn a_low_cost_alternative_that_misses_the_deadline_is_rejected_and_a_feasible_on
         if let Some(d) = deadline {
             goal.push(Condition::AtMost("clock".into(), d));
         }
-        ctx.payload = Value::map([("initial", Value::Map(initial)), ("goal", Value::List(goal.iter().map(Condition::to_value).collect()))]);
+        ctx.payload = Value::map([("initial", Value::Map(initial.into())), ("goal", Value::List(goal.iter().map(Condition::to_value).collect()))]);
         ctx.budget = WorkBudget::single("node_expansion", 100);
         let receipt = submit(rt, job, &ctx);
         assert_eq!(receipt.status, Status::Accepted, "{receipt:?}");
@@ -137,7 +137,7 @@ fn typed_actions_given_as_data_in_the_context_plan_as_the_configured_ones_do() {
             goal.push(Condition::AtMost("clock".into(), d));
         }
         ctx.payload = Value::map([
-            ("initial", Value::Map(initial)),
+            ("initial", Value::Map(initial.into())),
             ("goal", Value::List(goal.iter().map(Condition::to_value).collect())),
             ("actions", actions),
         ]);
@@ -218,7 +218,7 @@ fn the_published_planning_context_example_plans_as_documented() {
     poor.job_id = "job:deliver:poor".into();
     let mut initial = example.payload.get("initial").and_then(Value::as_map).unwrap().clone();
     initial.insert("coin".into(), Value::Int(1));
-    poor.payload = Value::map([("initial", Value::Map(initial)), ("goal", example.payload.get("goal").unwrap().clone()), ("actions", example.payload.get("actions").unwrap().clone())]);
+    poor.payload = Value::map([("initial", Value::Map(initial.into())), ("goal", example.payload.get("goal").unwrap().clone()), ("actions", example.payload.get("actions").unwrap().clone())]);
     let r = run(&mut rt, poor);
     assert_eq!((r.kind, r.reason_code.as_str()), (ResultKind::NoDecision, "PROVEN_INFEASIBLE"));
 }

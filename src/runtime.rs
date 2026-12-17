@@ -105,7 +105,7 @@ impl JobTrigger {
             ("interval", _) => Err(bad(&format!("an interval trigger is an integer of at least 1 tick, not {value:?}"))),
             ("deadline", Value::Int(t)) => Ok(JobTrigger::Deadline { tick: *t }),
             ("unexpected_outcome", predicted) => Ok(JobTrigger::UnexpectedOutcome { predicted: predicted.clone() }),
-            ("event", Value::Str(event_type)) => Ok(JobTrigger::Event { event_type: event_type.clone() }),
+            ("event", Value::Str(event_type)) => Ok(JobTrigger::Event { event_type: event_type.to_string() }),
             _ => Err(bad(&format!("not a trigger: {v:?}"))),
         }
     }
@@ -935,7 +935,7 @@ impl DecisionRuntime {
         let to_entry = |reg: &RegisteredProvider| {
             let mut map = reg.provider.descriptor().to_value().as_map().cloned().unwrap_or_default();
             map.insert("lifecycle".into(), reg.lifecycle.as_str().into());
-            Value::Map(map)
+            Value::Map(map.into())
         };
         if let Some(pid) = provider_id {
             let reg = self
@@ -1012,7 +1012,7 @@ impl DecisionRuntime {
         let opt_nonempty = |k: &str| -> Result<Option<String>> {
             match parameters.get(k) {
                 None | Some(Value::Null) => Ok(None),
-                Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.clone())),
+                Some(Value::Str(s)) if !s.is_empty() => Ok(Some(s.to_string())),
                 Some(other) => Err(bad(&format!("{k} must be a non-empty string, not {other:?}"))),
             }
         };
@@ -1344,7 +1344,7 @@ impl DecisionRuntime {
                 other => {
                     let mut m = BTreeMap::new();
                     m.insert("previous_payload".into(), other);
-                    m
+                    m.into()
                 }
             };
             payload_map.insert("confirmed_outcome".into(), actual.clone());
@@ -1514,7 +1514,7 @@ impl DecisionRuntime {
                 other => {
                     let mut m = BTreeMap::new();
                     m.insert("previous_payload".into(), other);
-                    m
+                    m.into()
                 }
             };
             payload_map.insert("triggered_by_event".into(), event_type.into());
@@ -1611,7 +1611,7 @@ impl DecisionRuntime {
                 other => {
                     let mut m = BTreeMap::new();
                     m.insert("previous_payload".into(), other);
-                    m
+                    m.into()
                 }
             };
             payload_map.insert("triggered_by_event".into(), event_type.into());
@@ -1863,10 +1863,10 @@ impl DecisionRuntime {
     /// current tick, the aging rate, the last subject scheduled and the next sequence number for jobs the runtime
     /// creates. `checksum` is the hash of the body.
     pub fn export_checkpoint(&self) -> Value {
-        let prov_states: BTreeMap<String, Value> = self
+        let prov_states: BTreeMap<nexus::Text, Value> = self
             .providers
             .iter()
-            .map(|(id, p)| (id.clone(), p.provider.export_state()))
+            .map(|(id, p)| (id.into(), p.provider.export_state()))
             .collect();
         let leases_val: Vec<Value> = self
             .leases
@@ -1904,14 +1904,14 @@ impl DecisionRuntime {
         let body = Value::map([
             ("version", CHECKPOINT_VERSION.into()),
             ("seed", (self.seed as i64).into()),
-            ("provider_states", Value::Map(prov_states)),
+            ("provider_states", Value::Map(prov_states.into())),
             ("leases", Value::List(leases_val)),
             ("jobs", Value::List(jobs_val)),
-            ("accepted_result_ids", Value::Map(self.accepted_result_ids.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
-            ("applied_outcomes", Value::Map(self.applied_outcomes.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("accepted_result_ids", Value::Map(self.accepted_result_ids.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())),
+            ("applied_outcomes", Value::Map(self.applied_outcomes.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())),
             ("confirmed_outcomes", Value::List(self.confirmed_outcomes.iter().map(ConfirmedOutcome::to_value).collect())),
             ("queue", Value::List(self.queue.iter().map(ScheduledJob::to_value).collect())),
-            ("live_frontiers", Value::Map(self.live_frontiers.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("live_frontiers", Value::Map(self.live_frontiers.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())),
             ("traces", Value::List(self.traces.iter().map(DecisionTrace::to_value).collect())),
             (
                 "receipts",
@@ -2010,7 +2010,7 @@ impl DecisionRuntime {
         let mut live_frontiers = BTreeMap::new();
         if let Some(m) = body.get("live_frontiers").and_then(Value::as_map) {
             for (scope, rev) in m {
-                live_frontiers.insert(scope.clone(), rev.as_str().ok_or_else(|| bad("a live frontier is a revision string"))?.to_string());
+                live_frontiers.insert(scope.to_string(), rev.as_str().ok_or_else(|| bad("a live frontier is a revision string"))?.to_string());
             }
         }
         let traces = list("traces").iter().map(DecisionTrace::from_value).collect::<Result<Vec<_>>>()?;
@@ -2038,7 +2038,7 @@ impl DecisionRuntime {
                 let mut out = BTreeMap::new();
                 for (k, v) in m {
                     let h = v.as_str().ok_or_else(|| bad("applied_outcomes map values must be hash strings"))?;
-                    out.insert(k.clone(), h.to_string());
+                    out.insert(k.to_string(), h.to_string());
                 }
                 out
             }
@@ -2075,7 +2075,7 @@ impl DecisionRuntime {
                 let mut out = BTreeMap::new();
                 for (k, v) in m {
                     let h = v.as_str().ok_or_else(|| bad("accepted_result_ids map values must be hash strings"))?;
-                    out.insert(k.clone(), h.to_string());
+                    out.insert(k.to_string(), h.to_string());
                 }
                 out
             }
@@ -2105,7 +2105,7 @@ impl DecisionRuntime {
         if let Some(ps) = body.get("provider_states").and_then(Value::as_map) {
             let mut restored: Vec<(String, Value)> = Vec::new();
             for (id, st) in ps {
-                let Some(reg) = self.providers.get_mut(id) else { continue };
+                let Some(reg) = self.providers.get_mut(id.as_str()) else { continue };
                 let backup = reg.provider.export_state();
                 if let Err(e) = reg.provider.restore_state(st) {
                     for (done, previous) in restored.into_iter().rev() {
@@ -2115,7 +2115,7 @@ impl DecisionRuntime {
                     }
                     return Err(e);
                 }
-                restored.push((id.clone(), backup));
+                restored.push((id.to_string(), backup));
             }
         }
         self.seed = seed;
@@ -2211,7 +2211,7 @@ fn observer_may_see_job(observer: &nexus::Observer, subject_id: &str, observer_s
 }
 
 fn counts_to_value(counts: &BTreeMap<String, u64>) -> Value {
-    Value::Map(counts.iter().map(|(k, v)| (k.clone(), Value::Int(*v as i64))).collect())
+    Value::Map(counts.iter().map(|(k, v)| (k.into(), Value::Int(*v as i64))).collect())
 }
 
 fn counts_from_value(v: Option<&Value>) -> Result<BTreeMap<String, u64>> {
@@ -2220,7 +2220,7 @@ fn counts_from_value(v: Option<&Value>) -> Result<BTreeMap<String, u64>> {
         for (k, n) in m {
             match n {
                 Value::Int(n) if *n >= 0 => {
-                    out.insert(k.clone(), *n as u64);
+                    out.insert(k.to_string(), *n as u64);
                 }
                 other => return Err(bad(&format!("work used of {k} is a count, not {other:?}"))),
             }
@@ -2455,14 +2455,14 @@ impl nexus::Provider for DecisionRuntime {
                             if privileged {
                                 desc_map.insert("lifecycle".into(), reg.lifecycle.as_str().into());
                             }
-                            out.push(Value::Map(desc_map));
+                            out.push(Value::Map(desc_map.into()));
                         } else {
                             for reg in self.providers.values() {
                                 let mut desc_map = reg.provider.descriptor().to_value().as_map().cloned().unwrap_or_default();
                                 if privileged {
                                     desc_map.insert("lifecycle".into(), reg.lifecycle.as_str().into());
                                 }
-                                out.push(Value::Map(desc_map));
+                                out.push(Value::Map(desc_map.into()));
                             }
                         }
                         out
@@ -2562,7 +2562,7 @@ impl nexus::Provider for DecisionRuntime {
                                 format!("observer {} is not authorised for frontier inspection", observer.id),
                             ));
                         }
-                        vec![Value::Map(self.live_frontiers.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())]
+                        vec![Value::Map(self.live_frontiers.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())]
                     }
                     "query" => {
                         return Err(NexusError::new(
@@ -2628,7 +2628,7 @@ impl nexus::Provider for DecisionRuntime {
                 }
             })
             .filter(|e| nexus::provider::event_readable(e, observer) && filter.matches(e))
-            .collect();
+            .map(Into::into).collect();
         Ok(nexus::provider::EventPage { events, next_cursor, frontier: self.get_frontier("oracle")? })
     }
 

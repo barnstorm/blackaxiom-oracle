@@ -34,7 +34,7 @@ impl StageSpec {
 
     pub fn to_value(&self) -> Value {
         let mut m = BTreeMap::new();
-        m.insert("id".to_string(), self.id.as_str().into());
+        m.insert("id".into(), self.id.as_str().into());
         m.insert("type".into(), self.stage_type.as_str().into());
         m.insert("provider".into(), self.provider_id.as_str().into());
         m.insert("inputs".into(), Value::List(self.inputs.iter().map(|s| s.as_str().into()).collect()));
@@ -48,7 +48,7 @@ impl StageSpec {
         if let Some(mfi) = self.max_feedback_iterations {
             m.insert("max_feedback_iterations".into(), (mfi as i64).into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 }
 

@@ -82,7 +82,7 @@ impl Provider for MockWorld {
     fn read_events(&self, _scope: &str, after: Cursor, _through: Option<Cursor>, _filter: &EventFilter, _observer: &Observer, limit: usize) -> Result<EventPage> {
         let events: Vec<Event> = self.events.iter().filter(|e| e.sequence > after).take(limit).cloned().collect();
         let next_cursor = events.last().map_or(after, |e| e.sequence);
-        Ok(EventPage { events, next_cursor, frontier: self.frontier.clone() })
+        Ok(EventPage { events: events.into_iter().map(Into::into).collect(), next_cursor, frontier: self.frontier.clone() })
     }
 }
 

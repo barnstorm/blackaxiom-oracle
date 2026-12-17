@@ -152,7 +152,7 @@ impl ProviderDescriptor {
 
     pub fn to_value(&self) -> Value {
         let mut m = BTreeMap::new();
-        m.insert("id".to_string(), self.id.as_str().into());
+        m.insert("id".into(), self.id.as_str().into());
         m.insert("implementation_version".into(), self.implementation_version.as_str().into());
         m.insert("protocol_min".into(), Value::map([("major", (self.protocol_min.major as i64).into()), ("minor", (self.protocol_min.minor as i64).into())]));
         m.insert("protocol_max".into(), Value::map([("major", (self.protocol_max.major as i64).into()), ("minor", (self.protocol_max.minor as i64).into())]));
@@ -168,7 +168,7 @@ impl ProviderDescriptor {
         if let Some(ss) = &self.state_schema {
             m.insert("state_schema".into(), ss.as_str().into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
@@ -274,22 +274,22 @@ impl WorkBudget {
 
     /// As data: `{unit: limit, ...}`, and with a job budget left, `remaining: {unit: left, ...}` beside the limits.
     pub fn to_value(&self) -> Value {
-        let mut m: BTreeMap<String, Value> = self.limits.iter().map(|(k, v)| (k.clone(), Value::Int(*v as i64))).collect();
+        let mut m: BTreeMap<nexus::Text, Value> = self.limits.iter().map(|(k, v)| (k.into(), Value::Int(*v as i64))).collect();
         if !self.remaining.is_empty() {
-            m.insert("remaining".into(), Value::Map(self.remaining.iter().map(|(k, v)| (k.clone(), Value::Int(*v as i64))).collect()));
+            m.insert("remaining".into(), Value::Map(self.remaining.iter().map(|(k, v)| (k.into(), Value::Int(*v as i64))).collect()));
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
-        let counts = |m: &BTreeMap<String, Value>| -> Result<BTreeMap<String, u64>> {
+        let counts = |m: &BTreeMap<nexus::Text, Value>| -> Result<BTreeMap<String, u64>> {
             let mut out = BTreeMap::new();
             for (k, val) in m {
                 let n = val.as_int().ok_or_else(|| bad("budget limit must be int"))?;
                 if n < 0 {
                     return Err(bad("budget limit must be non-negative"));
                 }
-                out.insert(k.clone(), n as u64);
+                out.insert(k.to_string(), n as u64);
             }
             Ok(out)
         };
@@ -341,14 +341,14 @@ impl DecisionContext {
             frontier: BTreeMap::new(),
             observer_scope: subject_id.into(),
             goals: Vec::new(),
-            belief_view: Value::Map(BTreeMap::new()),
+            belief_view: Value::Map(BTreeMap::new().into()),
             action_schema_refs: Vec::new(),
             commitment_refs: Vec::new(),
             model_capabilities: BTreeSet::new(),
             budget: WorkBudget::single("candidate_evaluation", 1024),
             random_seed: 0,
             random_counter: 0,
-            payload: Value::Map(BTreeMap::new()),
+            payload: Value::Map(BTreeMap::new().into()),
         }
     }
 
@@ -360,7 +360,7 @@ impl DecisionContext {
             ("profile_id", self.profile_id.as_str().into()),
             ("decision_epoch", (self.decision_epoch as i64).into()),
             ("logical_tick", self.logical_tick.into()),
-            ("frontier", Value::Map(self.frontier.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect())),
+            ("frontier", Value::Map(self.frontier.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect())),
             ("observer_scope", self.observer_scope.as_str().into()),
             ("goals", Value::List(self.goals.iter().map(|s| s.as_str().into()).collect())),
             ("belief_view", self.belief_view.clone()),
@@ -384,7 +384,7 @@ impl DecisionContext {
         let frontier = v
             .get("frontier")
             .and_then(Value::as_map)
-            .map(|m| m.iter().filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+            .map(|m| m.iter().filter_map(|(k, val)| val.as_str().map(|s| (k.into(), s.to_string()))).collect())
             .unwrap_or_default();
         Ok(DecisionContext {
             job_id: req_str(v, "job_id")?,
@@ -396,14 +396,14 @@ impl DecisionContext {
             frontier,
             observer_scope: v.get("observer_scope").and_then(Value::as_str).unwrap_or("").into(),
             goals: list("goals"),
-            belief_view: v.get("belief_view").cloned().unwrap_or(Value::Map(BTreeMap::new())),
+            belief_view: v.get("belief_view").cloned().unwrap_or(Value::Map(BTreeMap::new().into())),
             action_schema_refs: list("action_schema_refs"),
             commitment_refs: list("commitment_refs"),
             model_capabilities: list("model_capabilities").into_iter().collect(),
             budget: v.get("budget").map(WorkBudget::from_value).transpose()?.unwrap_or_default(),
             random_seed: v.get("random_seed").and_then(Value::as_int).unwrap_or(0) as u64,
             random_counter: v.get("random_counter").and_then(Value::as_int).unwrap_or(0) as u64,
-            payload: v.get("payload").cloned().unwrap_or(Value::Map(BTreeMap::new())),
+            payload: v.get("payload").cloned().unwrap_or(Value::Map(BTreeMap::new().into())),
         })
     }
 
@@ -559,30 +559,30 @@ impl DecisionResult {
 
     pub fn to_value(&self) -> Value {
         let mut m = BTreeMap::new();
-        m.insert("job_id".to_string(), self.job_id.as_str().into());
+        m.insert("job_id".into(), self.job_id.as_str().into());
         m.insert("result_id".into(), self.result_id.as_str().into());
         m.insert("decision_epoch".into(), (self.decision_epoch as i64).into());
         m.insert("status".into(), self.status.as_str().into());
         m.insert("kind".into(), self.kind.as_str().into());
-        m.insert("frontier".into(), Value::Map(self.frontier.iter().map(|(k, v)| (k.clone(), v.as_str().into())).collect()));
+        m.insert("frontier".into(), Value::Map(self.frontier.iter().map(|(k, v)| (k.into(), v.as_str().into())).collect()));
         m.insert("proposal".into(), self.proposal.clone());
         m.insert("dependencies".into(), Value::List(self.dependencies.iter().map(|s| s.as_str().into()).collect()));
         if let Some(sc) = &self.score {
             m.insert("score".into(), Value::map([("scale", sc.scale.as_str().into()), ("value", sc.value.into())]));
         }
-        m.insert("work_used".into(), Value::Map(self.work_used.iter().map(|(k, v)| (k.clone(), Value::Int(*v as i64))).collect()));
+        m.insert("work_used".into(), Value::Map(self.work_used.iter().map(|(k, v)| (k.into(), Value::Int(*v as i64))).collect()));
         m.insert("reason_code".into(), self.reason_code.as_str().into());
         if let Some(v) = self.valid_until_tick {
             m.insert("valid_until_tick".into(), v.into());
         }
-        Value::Map(m)
+        Value::Map(m.into())
     }
 
     pub fn from_value(v: &Value) -> Result<Self> {
         let frontier = v
             .get("frontier")
             .and_then(Value::as_map)
-            .map(|m| m.iter().filter_map(|(k, val)| val.as_str().map(|s| (k.clone(), s.to_string()))).collect())
+            .map(|m| m.iter().filter_map(|(k, val)| val.as_str().map(|s| (k.into(), s.to_string()))).collect())
             .unwrap_or_default();
         let dependencies = v
             .get("dependencies")
@@ -600,7 +600,7 @@ impl DecisionResult {
                 if n < 0 {
                     return Err(bad("work_used must be non-negative"));
                 }
-                work_used.insert(k.clone(), n as u64);
+                work_used.insert(k.to_string(), n as u64);
             }
         }
         Ok(DecisionResult {
@@ -780,7 +780,7 @@ pub fn decode_decision_envelope(v: &Value) -> Result<(Envelope, bool)> {
         let payload = req(v, "payload")?.clone();
         let job_id = match v.get("job_id") {
             None | Some(Value::Null) => None,
-            Some(Value::Str(s)) if !s.is_empty() => Some(s.clone()),
+            Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
             Some(_) => return Err(bad("legacy job_id must be a non-empty string")),
         };
         let correlation_id = job_id.unwrap_or_else(|| message_id.clone());

@@ -154,7 +154,7 @@ fn or_r02_t4_arc02_canonical_nexus_envelope_versioning_and_legacy_migration() {
     // Legacy JSON carrying an unsupported version is refused IncompatibleVersion.
     let mut bad_legacy = legacy_json.as_map().unwrap().clone();
     bad_legacy.insert("version".into(), Value::Int(99));
-    assert_eq!(decode_decision_envelope(&Value::Map(bad_legacy)).unwrap_err().code, ErrorCode::IncompatibleVersion);
+    assert_eq!(decode_decision_envelope(&Value::Map(bad_legacy.into())).unwrap_err().code, ErrorCode::IncompatibleVersion);
 
     // ExternalEndpointProvider restores legacy v0 outbox checkpoints cleanly into canonical nexus::Envelopes.
     let legacy_state = Value::map([

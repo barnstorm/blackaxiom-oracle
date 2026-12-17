@@ -250,8 +250,8 @@ fn the_decision_journal_labels_a_partial_slice_partial_and_a_completed_job_compl
     rt.register_provider(Box::new(GoapProvider::new("native:goap", fire).unwrap())).unwrap();
     let mut ctx = DecisionContext::new("job:fire", "agent:1", DecisionStage::Planning, 1, 1);
     ctx.payload = Value::map([
-        ("initial", Value::Map(GoapState::from([("has_axe".into(), false.into()), ("has_wood".into(), false.into()), ("warm".into(), false.into())]))),
-        ("goal", Value::Map(GoapState::from([("warm".into(), true.into())]))),
+        ("initial", Value::Map(GoapState::from([("has_axe".into(), false.into()), ("has_wood".into(), false.into()), ("warm".into(), false.into())]).into())),
+        ("goal", Value::Map(GoapState::from([("warm".into(), true.into())]).into())),
     ]);
     let r = rt.submit(&intent("op:fire", messages::BEGIN, Value::map([("provider_id", "native:goap".into()), ("context", ctx.to_value())]))).unwrap();
     assert_eq!(r.status, Status::Accepted);
@@ -587,8 +587,8 @@ fn a_lease_transfer_in_one_scope_cancels_and_journals_that_scopes_jobs_and_leave
 
     let mut plan_ctx = DecisionContext::new("job:plan", "agent.1", DecisionStage::Planning, 1, 1);
     plan_ctx.payload = Value::map([
-        ("initial", Value::Map(GoapState::from([("has_axe".into(), false.into()), ("has_wood".into(), false.into()), ("warm".into(), false.into())]))),
-        ("goal", Value::Map(GoapState::from([("warm".into(), true.into())]))),
+        ("initial", Value::Map(GoapState::from([("has_axe".into(), false.into()), ("has_wood".into(), false.into()), ("warm".into(), false.into())]).into())),
+        ("goal", Value::Map(GoapState::from([("warm".into(), true.into())]).into())),
     ]);
     let trigger = Value::List(vec![Value::map([("unexpected_outcome", "warm".into())])]);
     let plan_begin = Value::map([("provider_id", "native:goap".into()), ("context", plan_ctx.to_value()), ("triggers", trigger)]);

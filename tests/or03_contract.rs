@@ -38,7 +38,7 @@ fn fire_actions() -> Vec<GoapAction> {
 fn planning_job(id: &str, goal: GoapState, total_expansions: u64) -> DecisionContext {
     let initial = GoapState::from([("has_axe".into(), false.into()), ("has_wood".into(), false.into()), ("warm".into(), false.into())]);
     let mut ctx = DecisionContext::new(id, "agent:1", DecisionStage::Planning, 1, 1);
-    ctx.payload = Value::map([("initial", Value::Map(initial)), ("goal", Value::Map(goal))]);
+    ctx.payload = Value::map([("initial", Value::Map(initial.into())), ("goal", Value::Map(goal.into()))]);
     ctx.budget = WorkBudget::single("node_expansion", total_expansions);
     ctx
 }
@@ -835,7 +835,7 @@ fn or_r01_t4_partial_final_cancelled_and_failed_jobs_report_reason_and_work_used
     // Unsupported checkpoint version rejected with IncompatibleVersion and zero mutation.
     let mut bad_body = cp.get("body").unwrap().as_map().unwrap().clone();
     bad_body.insert("version".into(), Value::Int(99));
-    let bad_body_val = Value::Map(bad_body);
+    let bad_body_val = Value::Map(bad_body.into());
     let bad_cp = Value::map([("body", bad_body_val.clone()), ("checksum", nexus::json::hash(&bad_body_val).into())]);
     assert_eq!(Checkpoint::restore_checkpoint(&mut restored, &bad_cp).unwrap_err().code, ErrorCode::IncompatibleVersion);
 

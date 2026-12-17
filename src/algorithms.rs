@@ -104,11 +104,11 @@ impl DecisionProvider for UtilityProvider {
             if let Some(fm) = rc.get("factors").and_then(Value::as_map) {
                 for (k, v) in fm {
                     if let Some(i) = v.as_int() {
-                        factors.insert(k.clone(), i);
+                        factors.insert(k.to_string(), i);
                     }
                 }
             }
-            let payload = rc.get("payload").cloned().unwrap_or(Value::Map(BTreeMap::new()));
+            let payload = rc.get("payload").cloned().unwrap_or(Value::Map(BTreeMap::new().into()));
             cands.push(UtilityCandidate { id, eligible, factors, payload });
         }
         let limit = slice.limit_for("candidate_evaluation").max(1);
@@ -160,7 +160,7 @@ impl DecisionProvider for UtilityProvider {
 // 2. GOAP (Goal-Oriented Action Planning) with resumable A* search (spec 16, D-13, D-14, D-23)
 // ============================================================================
 
-pub type GoapState = BTreeMap<String, Value>;
+pub type GoapState = BTreeMap<nexus::Text, Value>;
 
 /// An ordered comparison between two integer facts (OR-01.T2: "A plan can evaluate a relation between two
 /// permitted state values").
@@ -232,7 +232,7 @@ impl Condition {
     /// Whether the condition holds on `state`.
     pub fn holds(&self, state: &GoapState) -> bool {
         match self {
-            Condition::Is(fact, value) => state.get(fact) == Some(value),
+            Condition::Is(fact, value) => state.get(fact.as_str()) == Some(value),
             Condition::AtLeast(fact, than) => integer(state, fact).is_some_and(|n| n >= *than),
             Condition::AtMost(fact, than) => integer(state, fact).is_some_and(|n| n <= *than),
             Condition::Compare(left, op, right) => match (integer(state, left), integer(state, right)) {
@@ -293,7 +293,7 @@ pub struct Goal(pub Vec<Condition>);
 
 impl From<GoapState> for Goal {
     fn from(state: GoapState) -> Self {
-        Goal(state.into_iter().map(|(fact, value)| Condition::Is(fact, value)).collect())
+        Goal(state.into_iter().map(|(fact, value)| Condition::Is(fact.to_string(), value)).collect())
     }
 }
 
@@ -341,10 +341,10 @@ impl Effect {
     pub fn apply(&self, state: &mut GoapState) -> Result<()> {
         match self {
             Effect::Set(fact, value) => {
-                state.insert(fact.clone(), value.clone());
+                state.insert(fact.into(), value.clone());
             }
             Effect::Add { fact, delta, min, max, default } => {
-                let base = match state.get(fact) {
+                let base = match state.get(fact.as_str()) {
                     Some(Value::Int(n)) => *n,
                     None | Some(Value::Unknown) => default.ok_or_else(|| {
                         NexusError::new(ErrorCode::UnknownReference, format!("Add({fact}, {delta}): {fact} is unknown and the effect declares no default"))
@@ -353,7 +353,7 @@ impl Effect {
                 };
                 let next = add_within_limits(base, *delta, *min, *max)
                     .map_err(|e| NexusError::new(e.code, format!("Add({fact}, {delta}): {}", e.message)))?;
-                state.insert(fact.clone(), Value::Int(next));
+                state.insert(fact.into(), Value::Int(next));
             }
         }
         Ok(())
@@ -431,8 +431,8 @@ impl GoapAction {
         GoapAction {
             id: id.into(),
             cost,
-            preconditions: preconditions.into_iter().map(|(fact, value)| Condition::Is(fact, value)).collect(),
-            effects: effects.into_iter().map(|(fact, value)| Effect::Set(fact, value)).collect(),
+            preconditions: preconditions.into_iter().map(|(fact, value)| Condition::Is(fact.to_string(), value)).collect(),
+            effects: effects.into_iter().map(|(fact, value)| Effect::Set(fact.to_string(), value)).collect(),
             requires_present: false,
         }
     }
@@ -731,7 +731,7 @@ impl GoapSearch {
                                 ("f", Value::Int(*f)),
                                 ("g", Value::Int(*g)),
                                 ("path", Value::List(path.iter().map(|s| s.as_str().into()).collect())),
-                                ("state", Value::Map(state.clone())),
+                                ("state", Value::Map(state.clone().into())),
                             ])
                         })
                         .collect(),
@@ -739,7 +739,7 @@ impl GoapSearch {
             ),
             (
                 "best_g",
-                Value::List(self.best_g.iter().map(|(state, g)| Value::map([("state", Value::Map(state.clone())), ("g", Value::Int(*g))])).collect()),
+                Value::List(self.best_g.iter().map(|(state, g)| Value::map([("state", Value::Map(state.clone().into())), ("g", Value::Int(*g))])).collect()),
             ),
             ("expansions", Value::Int(self.expansions as i64)),
             ("finished", self.finished.as_ref().map_or(Value::Null, GoapOutcome::to_value)),
@@ -790,7 +790,7 @@ pub fn plan_goap(initial: GoapState, goal: impl Into<Goal>, actions: Vec<GoapAct
 fn goal_from_value(v: Option<&Value>) -> Result<Goal> {
     match v {
         None | Some(Value::Null) => Ok(Goal::default()),
-        Some(Value::Map(m)) => Ok(Goal::from(m.clone())),
+        Some(Value::Map(m)) => Ok(Goal::from(m.clone().into_inner())),
         Some(Value::List(items)) => Ok(Goal(items.iter().map(Condition::from_value).collect::<Result<_>>()?)),
         Some(other) => Err(bad(&format!("GOAP goal must be a map of fact values or a list of conditions, not {other:?}"))),
     }
@@ -1108,7 +1108,7 @@ pub enum BtNode {
 pub fn tick_bt(node: &BtNode, state: &GoapState, chosen_action: &mut Option<String>) -> BtStatus {
     match node {
         BtNode::Condition { key, expected } => {
-            if state.get(key) == Some(expected) {
+            if state.get(key.as_str()) == Some(expected) {
                 BtStatus::Success
             } else {
                 BtStatus::Failure
@@ -1441,7 +1441,7 @@ impl<A: Clone + Ord + std::fmt::Debug> MctsSearch<A> {
         Value::map([
             ("root_player", Value::Int(self.root_player as i64)),
             ("rollouts", Value::Int(self.rollouts as i64)),
-            ("rng", Value::map([("state", Value::Str(self.rng.state.to_string())), ("draws", Value::Int(self.rng.draws as i64))])),
+            ("rng", Value::map([("state", self.rng.state.to_string().into()), ("draws", Value::Int(self.rng.draws as i64))])),
             (
                 "candidates",
                 Value::List(

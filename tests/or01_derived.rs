@@ -33,8 +33,8 @@ fn or01_t1_numeric_threshold_through_derived_facts() {
         GoapAction::exact(
             &format!("gather_{k}"),
             1,
-            needs.map_or_else(GoapState::new, |j| GoapState::from([(format!("wood_{j}"), true.into())])),
-            GoapState::from([(format!("wood_{k}"), true.into())]),
+            needs.map_or_else(GoapState::new, |j| GoapState::from([(format!("wood_{j}").into(), true.into())])),
+            GoapState::from([(format!("wood_{k}").into(), true.into())]),
         )
     };
     let actions = vec![gather(1, None), gather(2, Some(1)), gather(3, Some(2))];
