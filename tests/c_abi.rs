@@ -411,6 +411,37 @@ fn or_r03_t3_c_abi_callbacks_ownership_lifecycle_outbox_receive_and_errors() {
     }
 }
 
+/// The directory that holds the library this test was built with.
+///
+/// `cargo test` builds the cdylib with the test but does not copy it up to `target/<profile>`; only `cargo build` does.
+/// So it is looked for where the build leaves it, under the nearest ancestor of this test's executable that holds one:
+/// the directory itself, `deps/` (the classic layout) and `build/<package>/<unit>/out/` (the build-directory layout, where
+/// the library's unit is a sibling of the test's). Of those the most recently built is the one this run built, so an
+/// older copy a past `cargo build` left in the profile directory is not preferred over it.
+fn library_dir(lib_name: &str) -> PathBuf {
+    let exe = std::env::current_exe().expect("current_exe");
+    for dir in exe.ancestors().skip(1) {
+        let mut found: Vec<PathBuf> = [dir.to_path_buf(), dir.join("deps")]
+            .into_iter()
+            .map(|d| d.join(lib_name))
+            .filter(|p| p.is_file())
+            .collect();
+        if let Ok(units) = std::fs::read_dir(dir.join("build").join(env!("CARGO_PKG_NAME"))) {
+            found.extend(
+                units
+                    .flatten()
+                    .map(|u| u.path().join("out").join(lib_name))
+                    .filter(|p| p.is_file()),
+            );
+        }
+        let built = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if let Some(newest) = found.into_iter().max_by_key(built) {
+            return newest.parent().expect("a file has a directory").to_path_buf();
+        }
+    }
+    panic!("no {lib_name} built under any ancestor of {}", exe.display())
+}
+
 /// OR-R03.T3: Compiles and executes a real C11 client (`tests/c_smoke.c`) against `include/decision_sdk.h` and the
 /// built `oracle` shared library (`cdylib`).
 #[test]
@@ -419,8 +450,6 @@ fn or_r03_t3_compiled_c11_client_smoke_test() {
     let include_dir = manifest_dir.join("include");
     let c_src = manifest_dir.join("tests").join("c_smoke.c");
 
-    // Locate the freshly built cdylib by walking up from current_exe() (works for both classic target/<profile>/deps
-    // and Cargo's build-dir layout target/<profile>/build/<pkg>/<hash>/out/).
     #[cfg(target_os = "windows")]
     let lib_name = "oracle.dll";
     #[cfg(target_os = "macos")]
@@ -428,13 +457,7 @@ fn or_r03_t3_compiled_c11_client_smoke_test() {
     #[cfg(all(unix, not(target_os = "macos")))]
     let lib_name = "liboracle.so";
 
-    let exe_path = std::env::current_exe().expect("current_exe");
-    let target_profile_dir = exe_path
-        .ancestors()
-        .skip(1)
-        .find(|dir| dir.join(lib_name).exists())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| panic!("expected built cdylib {lib_name} in an ancestor of {}", exe_path.display()));
+    let target_profile_dir = library_dir(lib_name);
     let lib_file = target_profile_dir.join(lib_name);
 
     let compiler = ["gcc", "clang", "cc"]
